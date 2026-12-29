@@ -1,6 +1,5 @@
 namespace bloodline
 
-/// Pieces that open, close, escape or separate something in at least one grammar.
 priv const PIECES: [str; 48] = [
     "\"", "'", "`", "\\", "\n", "\r\n", " ", "/", "//", "/*", "*/", "#", "##", "{", "}", "(", ")",
     "$$", "%", "%w[", "]", "[", "[[", "]]", "--", "--[", "=", "=begin\n", "\n=end", "<<", "<<<", "EOF",
@@ -24,7 +23,7 @@ test "no input traps, and every line is counted once" (seed: u64) {
             let n = data.len()
             let lines: u64 = if n > 0 && data.byte(n - 1) != '\n' { 1 } else { 0 }
             for b in data.view_of() { if b == '\n' { lines += 1 } }
-            data.resize(n + PAD, 0)
+            data.resize(n + ZERO_PADDING, 0)
             assert count_lines(data, n, r.grammars, lang, mut blocks).lines() == lines
         }
     }

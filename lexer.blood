@@ -1,24 +1,16 @@
-/// Finds comments. The lexer jumps between the candidates `build_masks` marked, decides what each
-/// one opens, and clears the bytes of every comment from the code mask.
 namespace bloodline
 
-/// Embedded code deeper than this is read as plain string content.
-priv const MAX_DEPTH: u64 = 64
+priv const MAX_INTERPOLATION_DEPTH: u64 = 64
 
-/// What `open_token` answers when the bytes at hand open nothing.
-priv const NOTHING: u64 = std.u64.MAX
+priv const NO_TOKEN: u64 = std.u64.MAX
 
-/// How far a literal that is only recognized by its end is searched. Without a bound, a file of
-/// openers that never close would cost time quadratic in its size.
-priv const LITERAL_REACH: u64 = 65_536
-priv const HEREDOC_REACH: u64 = 1_048_576
+priv const LITERAL_SCAN_LIMIT: u64 = 65_536
+priv const HEREDOC_SCAN_LIMIT: u64 = 1_048_576
+priv const MAX_RAW_HASHES: u64 = 8
 
-/// The text being lexed and the grammars its regions can use. `data` ends in zero padding.
 @derive(Copy)
 pub struct Source { pub data: [u8], pub grammars: [Grammar] }
 
-/// Lexes `from..end` with grammar `lang`, and answers where it stopped: at `end`, or just past the
-/// grammar's `leave` word.
 pub fn lex(src: Source, mut blocks: [Block], lang: u64, from: u64, end: u64, depth: u64) -> u64 {
     let g = src.grammars[lang]
     let p = from
@@ -36,11 +28,10 @@ priv fn at_word(d: [u8], p: u64, w: Word) -> bool {
     (std.bytes.load_u64_le(d, p) & w.mask) == w.key
 }
 
-/// Where lexing goes on after the byte at `p`: past the token it opens, or one byte on.
 priv fn step(src: Source, mut blocks: [Block], lang: u64, p: u64, end: u64, depth: u64) -> u64 {
     let g = src.grammars[lang]
     let c = src.data[p]
-    let slot = g.first[c.to_u64()].to_u64()
+    let slot = g.first_token_plus_one[c.to_u64()].to_u64()
     if slot == 0 { return p + 1 }
     let i = slot - 1
     while i < g.tokens.len() {
@@ -48,7 +39,7 @@ priv fn step(src: Source, mut blocks: [Block], lang: u64, p: u64, end: u64, dept
         if t.open.first() != c { break }
         if at_word(src.data, p, t.open) && in_place(src.data, p, t.place) {
             let next = open_token(src, mut blocks, lang, t, g.children[i], p, end, depth)
-            if next != NOTHING { return next }
+            if next != NO_TOKEN { return next }
         }
         i += 1
     }
@@ -79,10 +70,8 @@ priv fn is_ident(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 128
 }
 
-/// Whether a `?` right after `b` is the ternary operator.
 priv fn ends_value(b: u8) -> bool { is_ident(b) || b == ')' || b == ']' || b == '}' || b == '"' || b == '\'' }
 
-/// Reads token `t` at `p`, clears it when it is a comment, and answers the offset after it.
 priv fn open_token(
     src: Source, mut blocks: [Block], lang: u64, t: Token, child: u64, p: u64, end: u64, depth: u64,
 ) -> u64 {
@@ -95,7 +84,7 @@ priv fn open_token(
             stop
         },
         .Block => {
-            let stop = if t.nests { nested_end(d, t, body, end) } else { past(d, body, end, t.close) }
+            let stop = if t.nests_or_continues { nested_end(d, t, body, end) } else { past(d, body, end, t.close) }
             clear_code(mut blocks, p, stop)
             stop
         },
@@ -105,13 +94,13 @@ priv fn open_token(
             stop
         },
         .Str => string_end(src, mut blocks, lang, t, body, end, depth),
-        .Char => char_end(d, p),
+        .CharOrQuote => char_or_quote_end(d, p),
         .Skip => p + t.span,
         .LineStr => next_newline(blocks, p, end),
-        .Regex => regex_end(d, blocks, t, p, std.num.min(end, p + LITERAL_REACH)),
-        .Percent => percent_end(d, blocks, p, std.num.min(end, p + LITERAL_REACH)),
-        .Tail => end,
-        .Heredoc => heredoc_end(d, blocks, t, body, std.num.min(end, p + HEREDOC_REACH)),
+        .Regex => regex_end(d, blocks, t, p, std.num.min(end, p + LITERAL_SCAN_LIMIT)),
+        .Percent => percent_end(d, blocks, p, std.num.min(end, p + LITERAL_SCAN_LIMIT)),
+        .RestIsData => end,
+        .Heredoc => heredoc_end(d, blocks, t, body, std.num.min(end, p + HEREDOC_SCAN_LIMIT)),
         .RustRaw => rust_raw_end(d, p, end),
         .CppRaw => cpp_raw_end(d, p, end),
         .CsharpRaw => csharp_raw_end(d, p, end),
@@ -119,12 +108,11 @@ priv fn open_token(
         .LongStr => long_bracket_end(d, p, end),
         .LongComment => {
             let stop = long_bracket_end(d, body - 1, end)
-            if stop != NOTHING { clear_code(mut blocks, p, stop) }
+            if stop != NO_TOKEN { clear_code(mut blocks, p, stop) }
             stop
         },
         .NixStr => nix_string_end(src, mut blocks, lang, body, end, depth),
         .Embed => {
-            // The opening tag can hold attributes, which are not code of the child language.
             let start = past(d, body, end, Word.of(">"))
             if start >= end || d[start - 2] == '/' { return start }
             let stop = std.bytes.find(d, start, end, t.close.bytes()[0..t.close.len])
@@ -135,14 +123,12 @@ priv fn open_token(
     }
 }
 
-/// A word back as bytes, for a substring search.
 priv fn Word.bytes(w: Word) -> [u8; 8] {
     let out: [u8; 8] = [0u8; 8]
     for i in 0..8 { out[i] = ((w.key >> (i * 8)) & 255).to_u8() }
     out
 }
 
-/// The offset after the next `w` in `from..end`, or `end`.
 priv fn past(d: [u8], from: u64, end: u64, w: Word) -> u64 {
     if from >= end { return end }
     let bytes = w.bytes()
@@ -152,7 +138,7 @@ priv fn past(d: [u8], from: u64, end: u64, w: Word) -> u64 {
 
 priv fn line_comment_end(d: [u8], blocks: [Block], t: Token, body: u64, end: u64) -> u64 {
     let stop = next_newline(blocks, body, end)
-    if t.nests {
+    if t.nests_or_continues {
         // C joins a line that ends in a backslash to the next one before it reads comments.
         while stop < end && stop > body {
             let last = if d[stop - 1] == '\r' { stop - 2 } else { stop - 1 }
@@ -175,9 +161,8 @@ priv fn nested_end(d: [u8], t: Token, body: u64, end: u64) -> u64 {
     let level: u64 = 1
     let next_close = std.bytes.find(d, p, end, close[0..t.close.len])
     while next_close < end {
-        // An opener may overlap the closer found, as in `/*/`: whichever starts first counts.
-        let reach = std.num.min(next_close + t.open.len - 1, end)
-        let next_open = std.bytes.find(d, p, reach, open[0..t.open.len])
+        let overlap_end = std.num.min(next_close + t.open.len - 1, end)
+        let next_open = std.bytes.find(d, p, overlap_end, open[0..t.open.len])
         if next_open < next_close {
             level += 1
             p = next_open + t.open.len
@@ -192,20 +177,16 @@ priv fn nested_end(d: [u8], t: Token, body: u64, end: u64) -> u64 {
     end
 }
 
-/// The offset after string `t`, whose content starts at `body`. A string that must end on its line
-/// ends there even when it is not closed, so one stray quote never swallows the file.
 @overflow(wrap)
 priv fn string_end(
     src: Source, mut blocks: [Block], lang: u64, t: Token, body: u64, end: u64, depth: u64,
 ) -> u64 {
     let d = src.data
-    let limit = if t.multi { end } else { next_newline(blocks, body, end) }
+    let limit = if t.multiline_or_ruby { end } else { next_newline(blocks, body, end) }
     if body >= limit { return limit }
     let quote = t.close.first()
     let hole = t.interp.first()
-    let holes = t.interp.len > 0 && depth < MAX_DEPTH
-    // Most candidates in a string mean nothing there, so this walks the mask's bits in place and
-    // only loads a mask again after a jump.
+    let holes = t.interp.len > 0 && depth < MAX_INTERPOLATION_DEPTH
     let i = body >> 6
     let w = blocks[i].cand & (std.u64.MAX << (body & 63))
     while true {
@@ -223,9 +204,9 @@ priv fn string_end(
             next += t.close.len
         } else if holes && c == hole && at_word(d, p, t.interp) {
             next = interp_end(src, mut blocks, lang, t.interp_close, p + t.interp.len, limit, depth + 1)
-        } else if t.esc != 0 && c == t.esc {
+        } else if t.esc != NO_ESCAPE && c == t.esc {
             let escaped = if d[p + 1] == '\r' && d[p + 2] == '\n' { p + 2 } else { p + 1 }
-            if !t.multi && d[escaped] == '\n' { limit = next_newline(blocks, escaped + 1, end) }
+            if !t.multiline_or_ruby && d[escaped] == '\n' { limit = next_newline(blocks, escaped + 1, end) }
             next = escaped + 1
         } else {
             w = w & (w - 1)
@@ -238,8 +219,6 @@ priv fn string_end(
     limit
 }
 
-/// The offset after the `close` that ends embedded code starting at `from`. Its strings and
-/// comments are lexed as code of the same language.
 priv fn interp_end(
     src: Source, mut blocks: [Block], lang: u64, close: u8, from: u64, end: u64, depth: u64,
 ) -> u64 {
@@ -256,7 +235,7 @@ priv fn interp_end(
         } else if c == open {
             level += 1
             p += 1
-        } else if g.first[c.to_u64()] != 0 {
+        } else if g.first_token_plus_one[c.to_u64()] != 0 {
             p = step(src, mut blocks, lang, p, end, depth)
         } else {
             p += 1
@@ -265,9 +244,7 @@ priv fn interp_end(
     end
 }
 
-/// The offset after the literal at `p`, or after the lone quote when it is a lifetime, a digit
-/// separator or a prime.
-priv fn char_end(d: [u8], p: u64) -> u64 {
+priv fn char_or_quote_end(d: [u8], p: u64) -> u64 {
     let c = d[p + 1]
     if c == '\'' { return p + 2 }
     if c == '\\' {
@@ -281,8 +258,7 @@ priv fn char_end(d: [u8], p: u64) -> u64 {
     if c != '\n' && d[p + 1 + width] == '\'' { p + width + 2 } else { p + 1 }
 }
 
-/// Words after which `/` starts a regex rather than a division.
-priv fn takes_value(word: [u8]) -> bool {
+priv fn precedes_value(word: [u8]) -> bool {
     for w in [
         "return", "typeof", "case", "in", "of", "delete", "void", "throw", "new", "instanceof",
         "do", "else", "yield", "await", "if", "elsif", "unless", "when", "and", "or", "not",
@@ -293,47 +269,43 @@ priv fn takes_value(word: [u8]) -> bool {
     false
 }
 
-/// Whether a literal can start at `p`, rather than an operator between two values. With
-/// `commands`, a name may take it as an argument without parentheses, as in Ruby's `puts /x/`.
-priv fn value_can_start(d: [u8], blocks: [Block], p: u64, commands: bool) -> bool {
+priv fn value_can_start(d: [u8], blocks: [Block], p: u64, ruby: bool) -> bool {
     let .Some(at) = prev_code(blocks, p) else { return true }
     let c = d[at]
     if is_ident(c) {
         let from = at
         while from > 0 && at - from < 12 && is_ident(d[from - 1]) { from -= 1 }
-        return takes_value(d[from..at + 1])
-            || (commands && at + 1 < p && d[p + 1] > 32 && d[p + 1] != '=' && !(d[from] >= '0' && d[from] <= '9'))
+        return precedes_value(d[from..at + 1])
+            || (ruby && at + 1 < p && d[p + 1] > 32 && d[p + 1] != '=' && !(d[from] >= '0' && d[from] <= '9'))
     }
     match c {
         '(' | ',' | '=' | ':' | '[' | '!' | '&' | '|' | '?' | '{' | ';' | '+' | '-' | '*' | '%'
             | '~' | '^' => true,
         // `=> /x/` starts one; `<b>/</b>` in JSX does not.
         '>' => at > 0 && d[at - 1] == '=',
-        '<' => commands,
+        '<' => ruby,
         _ => false,
     }
 }
 
 priv fn regex_end(d: [u8], blocks: [Block], t: Token, p: u64, end: u64) -> u64 {
-    if !value_can_start(d, blocks, p, t.multi) { return NOTHING }
+    if !value_can_start(d, blocks, p, t.multiline_or_ruby) { return NO_TOKEN }
     let q = p + 1
     let in_class: bool = false
     while q < end {
         match d[q] {
-            '\n' => if !t.multi { return NOTHING },
+            '\n' => if !t.multiline_or_ruby { return NO_TOKEN },
             '\\' => q += 1,
-            // Only JavaScript lets a class hold a bare slash.
-            '[' => in_class = !t.multi,
+            '[' => in_class = !t.multiline_or_ruby,
             ']' => in_class = false,
             '/' => if !in_class { return q + 1 },
             _ => {},
         }
         q += 1
     }
-    NOTHING
+    NO_TOKEN
 }
 
-/// The offset after a Ruby percent literal. Brackets nest; any other delimiter closes itself.
 priv fn percent_end(d: [u8], blocks: [Block], p: u64, end: u64) -> u64 {
     let q = p + 1
     match d[q] {
@@ -341,8 +313,8 @@ priv fn percent_end(d: [u8], blocks: [Block], p: u64, end: u64) -> u64 {
         _ => {},
     }
     let open = d[q]
-    if open <= 32 || open >= 128 || is_ident(open) || open == '=' { return NOTHING }
-    if !value_can_start(d, blocks, p, true) { return NOTHING }
+    if open <= 32 || open >= 128 || is_ident(open) || open == '=' { return NO_TOKEN }
+    if !value_can_start(d, blocks, p, true) { return NO_TOKEN }
     let close: u8 = match open { '(' => ')', '[' => ']', '{' => '}', '<' => '>', _ => open }
     q += 1
     let level: u64 = 0
@@ -358,10 +330,9 @@ priv fn percent_end(d: [u8], blocks: [Block], p: u64, end: u64) -> u64 {
         }
         q += 1
     }
-    NOTHING
+    NO_TOKEN
 }
 
-/// The offset after a heredoc's closing word. `<<` is a shift unless a line with that word follows.
 priv fn heredoc_end(d: [u8], blocks: [Block], t: Token, body: u64, end: u64) -> u64 {
     let q = body
     if d[q] == '-' || d[q] == '~' { q += 1 }
@@ -371,8 +342,8 @@ priv fn heredoc_end(d: [u8], blocks: [Block], t: Token, body: u64, end: u64) -> 
     if quoted || quote == '\\' { q += 1 }
     let from = q
     while q < end && is_ident(d[q]) { q += 1 }
-    if q == from || (d[from] >= '0' && d[from] <= '9') { return NOTHING }
-    if quoted && d[q] != quote { return NOTHING }
+    if q == from || (d[from] >= '0' && d[from] <= '9') { return NO_TOKEN }
+    if quoted && d[q] != quote { return NO_TOKEN }
     let word = d[from..q]
     let at = next_newline(blocks, q, end)
     while at < end {
@@ -382,10 +353,9 @@ priv fn heredoc_end(d: [u8], blocks: [Block], t: Token, body: u64, end: u64) -> 
         if stop <= end && std.bytes.eq(d[at..stop], word) && !is_ident(d[stop]) { return stop }
         at = next_newline(blocks, at, end)
     }
-    NOTHING
+    NO_TOKEN
 }
 
-/// The offset after a `"` followed by `hashes` hash signs.
 priv fn hashed_quote_end(d: [u8], from: u64, end: u64, hashes: u64) -> u64 {
     let p = from
     while p < end {
@@ -403,27 +373,26 @@ priv fn rust_raw_end(d: [u8], p: u64, end: u64) -> u64 {
     let q = p
     while q > 0 && d[q - 1] == '#' { q -= 1 }
     let hashes = p - q
-    if q == 0 || d[q - 1] != 'r' { return NOTHING }
+    if q == 0 || d[q - 1] != 'r' { return NO_TOKEN }
     q -= 1
     if q > 0 && (d[q - 1] == 'b' || d[q - 1] == 'c') { q -= 1 }
-    if q > 0 && is_ident(d[q - 1]) { return NOTHING }
-    // Up to eight hashes fit the padding a match may read past `end`.
-    if hashes > 8 { return NOTHING }
+    if q > 0 && is_ident(d[q - 1]) { return NO_TOKEN }
+    if hashes > MAX_RAW_HASHES { return NO_TOKEN }
     hashed_quote_end(d, p + 1, end, hashes)
 }
 
 priv fn cpp_raw_end(d: [u8], p: u64, end: u64) -> u64 {
-    if p == 0 || d[p - 1] != 'R' { return NOTHING }
+    if p == 0 || d[p - 1] != 'R' { return NO_TOKEN }
     let q = p - 1
     while q > 0 && (d[q - 1] == 'u' || d[q - 1] == 'U' || d[q - 1] == 'L' || d[q - 1] == '8') { q -= 1 }
-    if q > 0 && is_ident(d[q - 1]) { return NOTHING }
+    if q > 0 && is_ident(d[q - 1]) { return NO_TOKEN }
     let from = p + 1
     let paren = from
     while paren - from <= 16 && d[paren] != '(' {
-        if d[paren] <= 32 || d[paren] == '"' { return NOTHING }
+        if d[paren] <= 32 || d[paren] == '"' { return NO_TOKEN }
         paren += 1
     }
-    if d[paren] != '(' { return NOTHING }
+    if d[paren] != '(' { return NO_TOKEN }
     let name = d[from..paren]
     let at = paren + 1
     while at < end {
@@ -451,7 +420,7 @@ priv fn csharp_raw_end(d: [u8], p: u64, end: u64) -> u64 {
         return end
     }
     let verbatim = p > 0 && (d[p - 1] == '@' || (d[p - 1] == '$' && p > 1 && d[p - 2] == '@'))
-    if !verbatim { return NOTHING }
+    if !verbatim { return NO_TOKEN }
     let q = p + 1
     while q < end {
         q = std.bytes.find_byte(d, q, end, '"') + 1
@@ -464,9 +433,9 @@ priv fn csharp_raw_end(d: [u8], p: u64, end: u64) -> u64 {
 
 priv fn swift_raw_end(d: [u8], blocks: [Block], p: u64, end: u64) -> u64 {
     let hashes: u64 = 0
-    while hashes <= 8 && d[p + hashes] == '#' { hashes += 1 }
+    while hashes <= MAX_RAW_HASHES && d[p + hashes] == '#' { hashes += 1 }
     let q = p + hashes
-    if hashes > 8 || d[q] != '"' { return NOTHING }
+    if hashes > MAX_RAW_HASHES || d[q] != '"' { return NO_TOKEN }
     if d[q + 1] == '"' && d[q + 2] == '"' {
         let at = q + 3
         while at < end {
@@ -480,12 +449,11 @@ priv fn swift_raw_end(d: [u8], blocks: [Block], p: u64, end: u64) -> u64 {
     hashed_quote_end(d, q + 1, next_newline(blocks, q, end), hashes)
 }
 
-/// The offset after a Lua or CMake `[==[ ... ]==]` that starts at `p`.
 priv fn long_bracket_end(d: [u8], p: u64, end: u64) -> u64 {
     let level: u64 = 0
     while p + 1 + level < end && d[p + 1 + level] == '=' { level += 1 }
     let q = p + 2 + level
-    if q > end || d[q - 1] != '[' { return NOTHING }
+    if q > end || d[q - 1] != '[' { return NO_TOKEN }
     while q < end {
         q = std.bytes.find_byte(d, q, end, ']') + 1
         if q >= end { break }
@@ -507,7 +475,7 @@ priv fn nix_string_end(src: Source, mut blocks: [Block], lang: u64, body: u64, e
                 '\\' => p += 4,
                 _ => return p + 2,
             }
-        } else if d[p] == '$' && d[p + 1] == '{' && depth < MAX_DEPTH {
+        } else if d[p] == '$' && d[p + 1] == '{' && depth < MAX_INTERPOLATION_DEPTH {
             p = interp_end(src, mut blocks, lang, '}', p + 2, end, depth + 1)
         } else {
             p += 1

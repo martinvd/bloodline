@@ -1,8 +1,3 @@
-/// Walks the roots in parallel and counts every source file.
-///
-/// Work is a stack of jobs per worker: a directory to list, or a batch of files to count. A worker
-/// takes its own newest job first, which keeps its paths warm, and gives its oldest half away as
-/// soon as another worker has nothing to do.
 namespace bloodline
 
 pub struct ScanOptions {
@@ -10,13 +5,10 @@ pub struct ScanOptions {
     pub hidden: bool = false,
     pub no_ignore: bool = false,
     pub excludes: Vec<walk.Glob> = [],
-    /// Whether to keep the counts of each file.
     pub per_file: bool = false,
-    /// `0` picks one per CPU.
     pub threads: u64 = 0,
 }
 
-/// The totals of one language.
 @derive(Copy, Eq, Show)
 pub struct Tally { pub files: u64 = 0, pub bytes: u64 = 0, pub counts: Counts = Counts {} }
 
@@ -29,28 +21,22 @@ pub fn Tally.add(mut t: Tally, more: Tally) {
 pub struct FileRow { pub path: str, pub lang: u64, pub counts: Counts }
 
 pub struct ScanResult {
-    /// One per entry of [[Registry.names]].
     pub tallies: Vec<Tally>,
     pub rows: Vec<FileRow>,
-    /// What could not be read, one message each.
     pub errors: Vec<str>,
 }
 
-/// Files counted before a worker looks at its queue again.
 priv const BATCH: u64 = 48
-/// The room a read starts with. Nearly every source file fits, so it takes one call.
 priv const READ_ROOM: u64 = 262_144
-/// A file by its name's place in a slab, and its language when the name tells.
+
 @derive(Copy)
 priv struct FileItem { priv off: u32, priv len: u32, priv lang: Match }
 
 priv enum Job {
     Dir {
         path: std.bytes.Bytes,
-        /// Where the part below the root starts in `path`.
-        rel: u64,
+        root_len: u64,
         root: u64,
-        /// The inherited ignore rules, `0` for none.
         rules: u64,
         in_repo: bool,
         hide_root_git: bool,
@@ -58,7 +44,6 @@ priv enum Job {
     Files { path: std.bytes.Bytes, names: std.bytes.Bytes, items: Vec<FileItem> },
 }
 
-/// What every worker reads and none writes.
 priv struct Plan {
     priv registry: Registry,
     priv options: ScanOptions,
@@ -66,16 +51,13 @@ priv struct Plan {
     priv workers: u64,
 }
 
-/// What the workers share: the jobs given away, and the ignore rules queued jobs refer to.
 priv linear struct Crew {
     priv queue: std.sync.Channel<Job>,
     priv bank: std.sync.Mutex<walk.DigBank>,
-    /// Jobs created and not yet finished. The worker that finishes the last one closes the queue.
     priv open_jobs: std.sync.Atomic<u64>,
     priv idle: std.sync.Atomic<u64>,
 }
 
-/// One worker's own state: its results, its stack, and buffers it reuses for every file.
 priv struct Worker {
     priv result: ScanResult,
     priv stack: Vec<Job>,
@@ -87,7 +69,6 @@ priv struct Worker {
     priv files: Vec<FileItem>,
     priv folded: std.bytes.Bytes,
     priv glob_scratch: walk.EntryScratch,
-    /// The rules of the directory listed last; siblings share them.
     priv rules: walk.DirIgnore,
     priv rules_id: u64,
 }
@@ -98,14 +79,13 @@ priv fn ScanResult.new(langs: u64) -> ScanResult {
 
 priv fn Worker.new(langs: u64) -> Worker {
     Worker {
-        result: ScanResult.new(langs), stack: [], data: std.bytes.Bytes.with_capacity(READ_ROOM + PAD),
+        result: ScanResult.new(langs), stack: [], data: std.bytes.Bytes.with_capacity(READ_ROOM + ZERO_PADDING),
         blocks: [], dirents: std.bytes.Bytes.new(), names: std.bytes.Bytes.new(), entries: [],
         files: [], folded: std.bytes.Bytes.new(), glob_scratch: walk.EntryScratch.new(),
         rules: walk.DirIgnore.root(false), rules_id: 0,
     }
 }
 
-/// Counts everything under the roots of `options`.
 pub fn scan(move registry: Registry, move options: ScanOptions) -> (Registry, ScanResult)
     needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.tasks.Tasks, walk.DarwinBulkSys }
 {
@@ -142,7 +122,6 @@ pub fn scan(move registry: Registry, move options: ScanOptions) -> (Registry, Sc
     (reg, merged)
 }
 
-/// The first job for the root at `path`, with the ignore rules that hold at its top.
 priv fn open_root(
     reg: Registry, path: [u8], at: u64, no_ignore: bool, global: Option<str>, mut errors: Vec<str>,
 ) -> (Option<Job>, walk.RootIgnore) needs { std.os.Libc, std.sys.Fs, walk.DarwinBulkSys } {
@@ -156,7 +135,6 @@ priv fn open_root(
     let owned = std.bytes.Bytes.new()
     owned.push_bytes(path)
     if stat.kind is .File {
-        // A file named on the command line is counted whatever the ignore rules say.
         let scratch = std.bytes.Bytes.new()
         let lang = reg.match_name(walk.leaf_of_bytes(path), mut scratch)
         let size = owned.len().to_u32()
@@ -166,7 +144,7 @@ priv fn open_root(
     if !(stat.kind is .Dir) { return (.None, none) }
     let ignore = if no_ignore { none } else { root_rules(path, global, mut errors) }
     let in_repo = ignore.in_repo
-    (.Some(Job.Dir { path: owned, rel: path.len(), root: at, rules: 0, in_repo, hide_root_git: false }), ignore)
+    (.Some(Job.Dir { path: owned, root_len: path.len(), root: at, rules: 0, in_repo, hide_root_git: false }), ignore)
 }
 
 priv fn root_rules(path: [u8], global: Option<str>, mut errors: Vec<str>) -> walk.RootIgnore
@@ -180,7 +158,6 @@ priv fn root_rules(path: [u8], global: Option<str>, mut errors: Vec<str>) -> wal
         let dots = walk.list_dir_raw(dir, list_config(true), { _name => true }, mut dirents, mut names, mut entries)?
         walk.build_root_ignore_options(path, dir, dots, .RepoOnly, global, walk.IgnoreOptions.default(), mut errors)
     } catch {
-        // The worker that lists this directory reports why it cannot be read.
         std.os.Errno { .. } => walk.RootIgnore.empty(),
     }
 }
@@ -193,9 +170,9 @@ priv fn run_worker(plan: Plan, crew: Crew) -> ScanResult needs { std.os.Libc, wa
     let w = Worker.new(plan.registry.names.len())
     while next_job(plan, crew, mut w) is .Some(job) {
         match move job {
-            .Dir { path, rel, root, rules, in_repo, hide_root_git } => {
+            .Dir { path, root_len, root, rules, in_repo, hide_root_git } => {
                 use_rules(crew, mut w, rules, in_repo, hide_root_git)
-                list_dir(plan, crew, mut w, path, rel, root, rules)
+                list_dir(plan, crew, mut w, path, root_len, root, rules)
             },
             .Files { path, names, items } => count_batch(plan, mut w, path, names, items),
         }
@@ -206,7 +183,8 @@ priv fn run_worker(plan: Plan, crew: Crew) -> ScanResult needs { std.os.Libc, wa
 }
 
 priv fn next_job(plan: Plan, crew: Crew, mut w: Worker) -> Option<Job> {
-    share_work(crew, mut w, w.stack.len() / 2)
+    let half_keeping_one = w.stack.len() / 2
+    share_work(crew, mut w, half_keeping_one)
     let own: Option<Job> = try { .Some(w.stack.pop()?) } catch { NotFound {} => .None }
     if own is .Some(_) { return own }
     if plan.workers > 1 { let _ = crew.idle.fetch_add(1, .AcqRel) }
@@ -215,8 +193,6 @@ priv fn next_job(plan: Plan, crew: Crew, mut w: Worker) -> Option<Job> {
     got
 }
 
-/// Gives the `count` oldest jobs of the stack to the queue when a worker is waiting. The oldest
-/// are the shallowest directories, so one gift is a lot of work.
 priv fn share_work(crew: Crew, mut w: Worker, count: u64) {
     if count == 0 || crew.idle.load(.Relaxed) == 0 { return }
     let jobs = std.mem.take(mut w.stack)
@@ -236,7 +212,6 @@ priv fn add_job(crew: Crew, mut w: Worker, move job: Job) {
     w.stack.push(job)
 }
 
-/// Makes `w.rules` the rules a directory inherits.
 priv fn use_rules(crew: Crew, mut w: Worker, id: u64, in_repo: bool, hide_root_git: bool) {
     if id == 0 {
         if w.rules_id != 0 || w.rules.has_rules() { w.rules = walk.DirIgnore.root(in_repo) }
@@ -253,14 +228,11 @@ priv fn note(mut errors: Vec<str>, code: i32, path: [u8]) {
     errors.push("$e")
 }
 
-/// Lists one directory: subdirectories become jobs, its files are counted here, and what is left
-/// of a very large directory becomes batches others can take.
-priv fn list_dir(plan: Plan, crew: Crew, mut w: Worker, path: std.bytes.Bytes, rel: u64, root: u64, rules: u64)
+priv fn list_dir(plan: Plan, crew: Crew, mut w: Worker, path: std.bytes.Bytes, root_len: u64, root: u64, rules: u64)
     needs { std.os.Libc, walk.DarwinBulkSys }
 {
     let opts = plan.options
-    let is_root = path.len() == rel
-    // Whatever happens below, this job's hold on its rules ends with it.
+    let is_root = path.len() == root_len
     defer walk.release_dig(crew.bank, rules)
     let opened = try std.os.DirFd.open_path_bytes(path, is_root)
     let dir = match move opened {
@@ -280,8 +252,7 @@ priv fn list_dir(plan: Plan, crew: Crew, mut w: Worker, path: std.bytes.Bytes, r
             return
         },
     }
-    // `rel` is where the root ends; the separator after it is not part of a relative path.
-    let below = path.view_of()[std.num.min(if is_root || path.byte(rel - 1) == '/' { rel } else { rel + 1 }, path.len())..path.len()]
+    let below = path.view_of()[std.num.min(if is_root || path.byte(root_len - 1) == '/' { root_len } else { root_len + 1 }, path.len())..path.len()]
     let held = rules
     let fresh = false
     if !opts.no_ignore && !is_root && (dots.has_gitignore || dots.has_ignore || dots.has_rgignore || !(dots.local_git is .None)) {
@@ -327,7 +298,7 @@ priv fn list_dir(plan: Plan, crew: Crew, mut w: Worker, path: std.bytes.Bytes, r
         if path.byte(path.len() - 1) != '/' { child.push_byte('/') }
         child.push_bytes(name)
         kids += 1
-        add_job(crew, mut w, Job.Dir { path: child, rel, root, rules: held, in_repo: w.rules.in_repo, hide_root_git: w.rules.hide_root_git })
+        add_job(crew, mut w, Job.Dir { path: child, root_len, root, rules: held, in_repo: w.rules.in_repo, hide_root_git: w.rules.hide_root_git })
     }
     walk.retain_dig(crew.bank, held, kids)
     let at = std.num.min(BATCH, w.files.len())
@@ -343,8 +314,8 @@ priv fn list_dir(plan: Plan, crew: Crew, mut w: Worker, path: std.bytes.Bytes, r
         add_job(crew, mut w, Job.Files { path: path.clone(), names, items })
         at = stop
     }
-    // This worker is busy with the files below, so even a single job is better off elsewhere.
-    share_work(crew, mut w, (w.stack.len() + 1) / 2)
+    let half_even_the_last = (w.stack.len() + 1) / 2
+    share_work(crew, mut w, half_even_the_last)
     let names = std.mem.replace(mut w.names, std.bytes.Bytes.new())
     for k in 0..std.num.min(BATCH, w.files.len()) {
         let f: FileItem = w.files[k]
@@ -392,7 +363,6 @@ priv fn count_file(plan: Plan, mut w: Worker, dir: std.os.DirFd, path: std.bytes
     }
 }
 
-/// `path/name`, without a leading `./`.
 priv fn joined(path: std.bytes.Bytes, name: [u8]) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(path.len() + name.len() + 1)
     if !std.bytes.eq(path, ".") {
@@ -403,7 +373,6 @@ priv fn joined(path: std.bytes.Bytes, name: [u8]) -> std.bytes.Bytes {
     out
 }
 
-/// Reads a file into `data`. With `probe`, stops after the first read unless a `#!` starts it.
 priv fn read_file(dir: std.os.DirFd, names: std.bytes.Bytes, from: u64, size: u64, probe: bool, mut data: std.bytes.Bytes)
     needs { std.os.Libc } fails { std.os.Errno }
 {
@@ -411,8 +380,7 @@ priv fn read_file(dir: std.os.DirFd, names: std.bytes.Bytes, from: u64, size: u6
     defer std.os.close_quiet(move fd)
     data.clear()
     while true {
-        // Doubles the room for a large file, and always leaves space for the padding.
-        let got = data.read_from_fd(fd, std.num.max(READ_ROOM / 2, data.len()) + PAD)?
+        let got = data.read_from_fd(fd, std.num.max(READ_ROOM / 2, data.len()) + ZERO_PADDING)?
         if got == 0 { return }
         if probe && !std.bytes.starts_with(data, "#!") { return }
     }

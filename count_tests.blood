@@ -1,6 +1,5 @@
 namespace bloodline
 
-/// Counts `text` as a file of `language`.
 priv fn counted(language: str, text: str) -> Counts {
     let r = Registry.new()
     let .Some(lang) = r.find(language) else {
@@ -10,7 +9,7 @@ priv fn counted(language: str, text: str) -> Counts {
     let data = std.bytes.Bytes.new()
     data.push_str(text)
     let n = data.len()
-    data.resize(n + PAD, 0)
+    data.resize(n + ZERO_PADDING, 0)
     let blocks: Vec<Block> = []
     count_lines(data, n, r.grammars, lang, mut blocks)
 }

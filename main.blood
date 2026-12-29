@@ -1,4 +1,3 @@
-/// `bloodline`: counts lines of code, comments and blanks per language.
 namespace bloodline
 
 pub const VERSION: str = "0.1.0"
@@ -42,7 +41,6 @@ pub fn main() -> u8 {
     }
 }
 
-/// Runs one invocation and answers its exit code: `1` when something could not be read.
 priv fn run(args: Args) -> u8
     needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, walk.DarwinBulkSys }
     fails { std.sys.IoError }
@@ -50,7 +48,8 @@ priv fn run(args: Args) -> u8
     let registry = Registry.new()
     if args.languages {
         for name in registry.names {
-            if name != PHP_CODE { std.sys.Stdio.write_out("$name\n")? }
+            let embedded_only = name == PHP_CODE
+            if !embedded_only { std.sys.Stdio.write_out("$name\n")? }
         }
         return 0
     }

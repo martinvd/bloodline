@@ -1,8 +1,5 @@
-/// The language table, and which entry a file belongs to.
 namespace bloodline
 
-/// `exts`, `files` and `shebangs` are space-separated, `exts` without the dot. A file's name is
-/// looked up as written and then in lowercase, so an uppercase entry matches only itself.
 pub struct Language {
     pub name: str,
     pub tokens: fn() -> Vec<Token>,
@@ -144,14 +141,12 @@ pub fn all_languages() -> Vec<Language> {
     ]
 }
 
-/// The table ready to use: every grammar compiled, every name indexed.
 pub struct Registry {
     pub names: Vec<str>,
     pub grammars: Vec<Grammar>,
     priv exts: Map<Vec<u8>, u64>,
     priv files: Map<Vec<u8>, u64>,
     priv shebangs: Map<Vec<u8>, u64>,
-    /// Entries whose extension several languages share.
     priv shared: Shared,
 }
 
@@ -203,8 +198,6 @@ priv fn Registry.must_find(r: Registry, name: str) -> u64 {
     found ?? 0
 }
 
-/// Points every embedding token at the grammar of its child language, and widens the parent's
-/// byte class so that one set of masks serves both.
 priv fn Registry.link_children(mut r: Registry) {
     for i in 0..r.grammars.len() {
         for k in 0..r.grammars[i].tokens.len() {
@@ -218,16 +211,13 @@ priv fn Registry.link_children(mut r: Registry) {
     }
 }
 
-/// What a file name says about its language.
 @derive(Copy, Eq, Show)
 pub enum Match {
     Known { lang: u64 },
-    /// No extension: only a `#!` line can tell.
     Shebang,
     Unknown,
 }
 
-/// The language of a file called `name`. `scratch` is reused between calls.
 pub fn Registry.match_name(r: Registry, name: [u8], mut scratch: std.bytes.Bytes) -> Match {
     let dot = std.bytes.rfind_byte(name, '.')
     let folded = has_upper(name)
@@ -235,7 +225,6 @@ pub fn Registry.match_name(r: Registry, name: [u8], mut scratch: std.bytes.Bytes
         scratch.clear()
         for b in name { scratch.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
     }
-    // A whole name says more than an extension: `CMakeLists.txt` is not text.
     if value_of(r.files, name) is .Some(lang) { return .Known(lang) }
     if folded && value_of(r.files, scratch) is .Some(lang) { return .Known(lang) }
     let .Some(at) = dot else { return .Shebang }
@@ -254,7 +243,6 @@ priv fn has_upper(name: [u8]) -> bool {
     false
 }
 
-/// The language a `#!` line names, such as `#!/usr/bin/env -S python3 -u`.
 pub fn Registry.match_shebang(r: Registry, text: [u8]) -> Option<u64> {
     if text.len() < 3 || text[0] != '#' || text[1] != '!' { return .None }
     let line = text[2..std.bytes.find_byte(text, 2, text.len(), '\n')]
@@ -280,26 +268,27 @@ pub fn Registry.match_shebang(r: Registry, text: [u8]) -> Option<u64> {
     .None
 }
 
-/// How much of a file the content checks of [[Registry.refine]] read.
 priv const REFINE_BYTES: u64 = 4096
 
-/// Corrects `lang` for the few extensions that several languages share.
 pub fn Registry.refine(r: Registry, lang: u64, text: [u8]) -> u64 {
     let head = text[0..std.num.min(text.len(), REFINE_BYTES)]
     let s = r.shared
     if lang == s.objective_c {
-        // `.m`: MATLAB comments start with `%`, which never starts a line of Objective-C.
         let objective_c = has(head, "#import") || has(head, "#include") || has(head, "@interface")
             || has(head, "@implementation") || has(head, "@import") || has(head, "//") || has(head, "/*")
-        if !objective_c && (has(head, "%") || has(head, "function ") || has(head, "end\n")) { return s.matlab }
+        let matlab = !objective_c && (has(head, "%") || has(head, "function ") || has(head, "end\n"))
+        if matlab { return s.matlab }
     } else if lang == s.typescript {
         // `.ts`: Qt Linguist translations are XML.
-        if std.bytes.starts_with(head, "<?xml") || std.bytes.starts_with(head, "<!DOCTYPE TS") { return s.xml }
+        let xml = std.bytes.starts_with(head, "<?xml") || std.bytes.starts_with(head, "<!DOCTYPE TS")
+        if xml { return s.xml }
     } else if lang == s.perl {
-        if has(head, ":- ") && !has(head, "use strict") && !has(head, "sub ") { return s.prolog }
+        let prolog = has(head, ":- ") && !has(head, "use strict") && !has(head, "sub ")
+        if prolog { return s.prolog }
     } else if lang == s.d {
         // `.d`: compilers write make rules there.
-        if has(head[0..std.bytes.find_byte(head, 0, head.len(), '\n')], ".o:") { return s.makefile }
+        let object_rule = has(head[0..std.bytes.find_byte(head, 0, head.len(), '\n')], ".o:")
+        if object_rule { return s.makefile }
     }
     lang
 }
