@@ -1,0 +1,186 @@
+namespace bloodline
+
+/// Counts `text` as a file of `language`.
+priv fn counted(language: str, text: str) -> Counts {
+    let r = Registry.new()
+    let .Some(lang) = r.find(language) else {
+        assert language == "a known language"
+        return Counts {}
+    }
+    let data = std.bytes.Bytes.new()
+    data.push_str(text)
+    let n = data.len()
+    data.resize(n + PAD, 0)
+    let blocks: Vec<Block> = []
+    count_lines(data, n, r.grammars, lang, mut blocks)
+}
+
+priv fn expect(language: str, text: str, code: u64, comment: u64, blank: u64) {
+    let got = counted(language, text)
+    let want = Counts { code, comment, blank }
+    if got != want { dbg("$language: $text") }
+    assert got == want
+}
+
+test "line ends and blanks" {
+    expect("C", "", 0, 0, 0)
+    expect("C", "x", 1, 0, 0)
+    expect("C", "x\n", 1, 0, 0)
+    expect("C", "x\n\n", 1, 0, 1)
+    expect("C", "\n", 0, 0, 1)
+    expect("C", "  \t", 0, 0, 1)
+    expect("C", "x\r\n\r\n// c\r\n", 1, 1, 1)
+    expect("JSON", "{\n\n}\n", 2, 0, 1)
+}
+
+test "every length around a block edge counts the same" {
+    for width in 0..200 {
+        let text = ""
+        for _ in 0..width { text.push(" ") }
+        text.push("x // y\n/* a\n\n b */ z\n  // c\n\n")
+        expect("C", text, 2, 2, 2)
+    }
+}
+
+test "comments in the C family" {
+    expect("C", "// a\nint x; // b\n/* c\n d */\n/* e */ int y;\n", 2, 3, 0)
+    expect("C", "char *s = \"/* no\";\nint a;\n", 2, 0, 0)
+    expect("C", "char *s = \"\\\"/*\";\nint a;\n", 2, 0, 0)
+    expect("C", "char c = '\"';\n// a\nchar d = '\\'';\n// b\n", 2, 2, 0)
+    expect("C", "// joined \\\n   still\nint x;\n", 1, 2, 0)
+    expect("C", "/* a\n\n   b */\n", 0, 2, 1)
+    expect("C", "/* never closed\nint x;\n", 0, 2, 0)
+    expect("C", "/*/ still open\n*/ int x;\n", 1, 1, 0)
+    expect("C", "/**/ int x;\n/***/\n", 1, 1, 0)
+    expect("C", "char *s = \"open\nint x; /* c */\n// d\n", 2, 1, 0)
+    expect("C++", "auto s = R\"x(\n// not a comment\n)\" /* )x\";\n// c\n", 3, 1, 0)
+    expect("C++", "int n = 1'000'000; // c\n// d\n", 1, 1, 0)
+    expect("C#", "var s = @\"\n// \"\"no\"\"\n\";\n// c\n", 3, 1, 0)
+    expect("C#", "var s = \"\"\"\n// no \"\" no\n\"\"\";\n// c\n", 3, 1, 0)
+    expect("Java", "String s = \"\"\"\n// no\n\"\"\";\n// c\n", 3, 1, 0)
+    expect("Go", "s := `\n// no\n/* no\n`\n// c\n", 4, 1, 0)
+    expect("Verilog", "x = 8'hff; // c\n// d\n", 1, 1, 0)
+}
+
+test "nested comments" {
+    expect("Rust", "/* a /* b */ c\n d */ fn f() {}\n", 1, 1, 0)
+    expect("Rust", "/* /*/ */ */\nx\n", 1, 1, 0)
+    expect("C", "/* a /* b */ x\n", 1, 0, 0)
+    expect("Haskell", "{- a {- b -}\n c -}\nmain = x -- y\n", 1, 2, 0)
+}
+
+test "Rust strings, characters and lifetimes" {
+    expect("Rust", "let s = r#\"\n// no \" /*\n\"#;\n// c\n", 3, 1, 0)
+    expect("Rust", "let s = \"\n// no\n\";\n// c\n", 3, 1, 0)
+    expect("Rust", "fn f<'a>(x: &'a str) {} // '\n// c\n", 1, 1, 0)
+    expect("Rust", "let q = '\"';\n// c\nlet r = b'\\\"';\n// d\n", 2, 2, 0)
+    expect("Rust", "let q = 'é'; let p = '\"';\n// c\n", 1, 1, 0)
+    expect("Rust", "/// doc\n//! doc\n", 0, 2, 0)
+    expect("Rust", "let xr = var\"a\";\n// c\n", 1, 1, 0)
+}
+
+test "JavaScript templates and regexes" {
+    expect("JavaScript", "const s = `\n// no\n`;\n// c\n", 3, 1, 0)
+    expect("JavaScript", "const s = `a $${b ? `/*` : \"}\"} c`;\n// c\n", 1, 1, 0)
+    expect("JavaScript", "const s = `$${f({ a: 1 })}\n// no\n`;\n", 3, 0, 0)
+    expect("JavaScript", "x.replace(/[/*]/g, '');\n// c\ny();\n", 2, 1, 0)
+    expect("JavaScript", "x = /`/;\n// c\ny();\n", 2, 1, 0)
+    expect("JavaScript", "const f = () => /`/.test(x);\n// c\n", 1, 1, 0)
+    expect("JavaScript", "return /`/;\n// c\n", 1, 1, 0)
+    expect("JavaScript", "a = b / c; // `\n// c\n`\n// no\n`\n", 4, 1, 0)
+    expect("JavaScript", "[\n  // why\n  /`/,\n]\n// c\n", 3, 2, 0)
+    expect("TSX", "<p>a</p> // x\n<br />\n// c\n", 2, 1, 0)
+    expect("JavaScript", "#!/usr/bin/env node\n// c\n", 1, 1, 0)
+}
+
+test "hash comments" {
+    expect("Python", "#!/usr/bin/env python\n# c\nx = '#' # d\n\"\"\"doc\n# no\n\"\"\"\n", 5, 1, 0)
+    expect("Python", "s = 'it\\'s'\n# c\n", 1, 1, 0)
+    expect("Ruby", "=begin\nx\n=end\nputs \"a #{b + \"#\"} c\"\n# c\n", 1, 4, 0)
+    expect("Ruby", "x = <<~SQL\n  # no\n  SQL\n# c\n", 3, 1, 0)
+    expect("Ruby", "list << Item\n# c\nItem.new\n", 2, 1, 0)
+    expect("Ruby", "x =~ /['\"]/\n# c\n", 1, 1, 0)
+    expect("Ruby", "x = $$'\n# c\ny = %w[a' \"b [c] ']\n# d\n", 2, 2, 0)
+    expect("Ruby", "x = /a '\n  # no\n/x\n# c\nputs /'/\n# d\nn = a / b # '\n# e\n", 5, 3, 0)
+    expect("Ruby", "c = ?#\n# c\nd = e ?'a' : 'b'\n# d\n", 2, 2, 0)
+    expect("Ruby", "q = f()?\"'\":'\"'\n# c\nq << %{\n# no\n}\n# d\n", 4, 2, 0)
+    expect("Ruby", "d.chomp(?/)\n# don't\n", 1, 1, 0)
+    expect("Assembly", "#include <x>\n# c\n  mov r0, #1 @ d\n@ e\n#ifdef Y\n", 3, 2, 0)
+    expect("Ruby", "x\n__END__\n# data\n", 3, 0, 0)
+    expect("YAML", "a: 'b # c'\n# d\n", 1, 1, 0)
+    expect("TOML", "a = \"\"\"\n# no\n\"\"\"\n# c\n", 3, 1, 0)
+    expect("Makefile", "all:\n\t# c\n\techo '#'\n", 2, 1, 0)
+    expect("Elixir", "x = ?\"\n# c\n", 1, 1, 0)
+    expect("Julia", "#= a #= b =# c\n=#\nx\n", 1, 2, 0)
+    expect("CMake", "#[[ a\nb ]]\nset(x) # c\n# d\n", 1, 3, 0)
+}
+
+test "shell quoting" {
+    expect("Shell", "#!/bin/sh\necho $$# $${x#y} a#b # c\n# d\n", 2, 1, 0)
+    expect("Shell", "cat <<EOF\n# no\nit's\nEOF\n# c\n", 4, 1, 0)
+    expect("Shell", "cat <<-'END'\n\t# no\n\tEND\n# c\n", 3, 1, 0)
+    expect("Shell", "cat << eof\n# no\neof\n# c\n", 3, 1, 0)
+    expect("Shell", "x=$$((1 << n))\n# c\n", 1, 1, 0)
+    expect("Shell", "cat <<< word\n# c\n", 1, 1, 0)
+    expect("Shell", "echo it\\'s\n# c\n", 1, 1, 0)
+    expect("Shell", "echo 'a\n# no\n'\n# c\n", 3, 1, 0)
+    expect("Shell", "x=\"$$(sed 's/\"//' f)\"\n# c\n", 1, 1, 0)
+}
+
+test "other families" {
+    expect("Lua", "--[==[ a\n ]] b\n]==] x = 1\ns = [[\n-- no\n]]\n-- c\n", 4, 3, 0)
+    expect("SQL", "select 'it''s -- no' -- c\n-- d\n/* e */\n", 1, 2, 0)
+    expect("Clojure", "(def q \\\") ; c\n; d\n", 1, 1, 0)
+    expect("Zig", "const s =\n    \\\\ // \" no\n;\n// c\n", 3, 1, 0)
+    expect("OCaml", "let c = '\"' (* c *)\n(* d (* e *)\n*)\n", 1, 2, 0)
+    expect("Nix", "x = ''\n  # no '''\n  $${f \"''\"}\n'';\n# c\n", 4, 1, 0)
+    expect("Swift", "let s = #\"a \" // no\"#\n// c\n", 1, 1, 0)
+    expect("Swift", "let s = \"a \\(f(\"/*\")) b\"\n// c\n", 1, 1, 0)
+    expect("Kotlin", "val s = \"a $${f(\"/*\")} b\"\n// c\n", 1, 1, 0)
+    expect("Fortran (fixed form)", "C a\n      call x\n* b\n", 1, 2, 0)
+    expect("Batch", "@echo off\nREM a\n:: b\nremove x\n", 2, 2, 0)
+    expect("Blood", "let s = \"a $${f(\"//\")} b\" // c\n// d\n", 1, 1, 0)
+    expect("MATLAB", "%{\na\n%}\nx = y'; % c\n", 1, 3, 0)
+    expect("Erlang", "X = $$\", % c\n% d\n", 1, 1, 0)
+}
+
+test "embedded languages" {
+    expect("HTML", "<!-- a\nb -->\n<p>Don't // x</p>\n<script>\n// c\nlet a = '<!--';\n</script>\n", 4, 3, 0)
+    expect("HTML", "<style>\n/* c */\na{}\n</style>\n<p>/* no */</p>\n", 4, 1, 0)
+    expect("Vue", "<script setup lang=\"ts\">\n/* c */\nx\n</script>\n<!-- d -->\n", 3, 2, 0)
+    expect("PHP", "<p>Don't</p>\n<?php\n// c ?>\n<b># no</b>\n<?php $$a = '?>'; # d\n/* e */\n", 5, 1, 0)
+    expect("PHP", "<?php\n#[Attr]\n# c\n$$x = <<<EOT\n// no\n  EOT;\n// d\n", 5, 2, 0)
+    expect("Markdown", "# title\n\n<!-- c -->\n```\n<!-- no\n```\ntext\n", 5, 1, 1)
+}
+
+test "languages from names" {
+    let r = Registry.new()
+    let scratch = std.bytes.Bytes.new()
+    for (name, want) in [
+        ("a.rs", "Rust"), ("A.RS", "Rust"), ("Makefile", "Makefile"), ("x.tar.py", "Python"),
+        ("CMakeLists.txt", "CMake"), ("notes.txt", "Text"), ("a.C", "C++"), ("a.c", "C"),
+        ("BUILD", "Bazel"), ("go.mod", "Go Module"), ("types.d.ts", "TypeScript"),
+        ("Dockerfile", "Dockerfile"),
+    ] {
+        let got = match r.match_name(name, mut scratch) { .Known(lang) => r.names[lang].clone(), _ => "" }
+        assert got == want
+    }
+    assert r.match_name("build", mut scratch) == .Shebang
+    assert r.match_name("photo.png", mut scratch) == .Unknown
+}
+
+test "languages from content" {
+    let r = Registry.new()
+    for (line, want) in [
+        ("#!/bin/sh\n", "Shell"), ("#!/usr/bin/env python3.12\n", "Python"),
+        ("#!/usr/bin/env -S A=1 node --x\n", "JavaScript"), ("#! /usr/bin/perl -w", "Perl"),
+    ] {
+        let got = match r.match_shebang(line) { .Some(lang) => r.names[lang].clone(), .None => "" }
+        assert got == want
+    }
+    assert r.match_shebang("no") is .None
+    assert r.match_shebang("#!") is .None
+    let m = r.find("Objective-C") ?? 0
+    assert r.names[r.refine(m, "% c\nx = 1\n")] == "MATLAB"
+    assert r.names[r.refine(m, "#import <x>\n")] == "Objective-C"
+}

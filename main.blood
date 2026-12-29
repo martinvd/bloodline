@@ -1,13 +1,74 @@
+/// `bloodline`: counts lines of code, comments and blanks per language.
 namespace bloodline
 
-pub fn greet() -> str {
-    "hello from bloodline\n"
+pub const VERSION: str = "0.1.0"
+
+/// Count lines of code, comments and blanks per language.
+@derive(cli.Command)
+@cli.Command(name: "bloodline")
+pub struct Args {
+    @cli.Command(positional: true, help: "Files or directories to count (default: the current directory)")
+    paths: Vec<cli.RawOperand>,
+    @cli.Command(short: "f", help: "Show every file instead of every language")
+    files: bool,
+    @cli.Command(short: "s", help: "Sort by this column", default: "code")
+    sort: Sort,
+    @cli.Command(short: "e", help: "Skip paths that match this glob (repeatable)", value_name: "GLOB")
+    exclude: Vec<str>,
+    @cli.Command(help: "Count hidden files and directories too")
+    hidden: bool,
+    @cli.Command(help: "Count files that .gitignore and .ignore exclude")
+    no_ignore: bool,
+    @cli.Command(short: "j", help: "Print JSON")
+    json: bool,
+    @cli.Command(help: "Worker threads (0: one per CPU)", default: "0")
+    threads: u64,
+    @cli.Command(help: "List the supported languages and exit")
+    languages: bool,
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        try {
+            run(cli.parse_versioned_bytes<Args>("bloodline", VERSION, std.os.args_bytes())?)?
+        } catch {
+            std.sys.IoError { kind, .. } if kind is .BrokenPipe => 0,
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("bloodline: $path: $kind")
+                1
+            },
+            u => cli.report(u),
+        }
+    }
 }
 
-test "greets" {
-    assert greet() == "hello from bloodline\n"
+/// Runs one invocation and answers its exit code: `1` when something could not be read.
+priv fn run(args: Args) -> u8
+    needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, walk.DarwinBulkSys }
+    fails { std.sys.IoError }
+{
+    let registry = Registry.new()
+    if args.languages {
+        for name in registry.names {
+            if name != PHP_CODE { std.sys.Stdio.write_out("$name\n")? }
+        }
+        return 0
+    }
+    let roots = [std.path.OsPath.from_bytes(p.path.view_of()) for p in args.paths]
+    if roots.is_empty() { roots.push(std.path.OsPath.from_str(".")) }
+    let (reg, found) = scan(move registry, ScanOptions {
+        roots, hidden: args.hidden, no_ignore: args.no_ignore,
+        excludes: [walk.Glob.parse(g) for g in args.exclude],
+        per_file: args.files, threads: args.threads,
+    })
+    let languages = language_rows(reg.names, found.tallies, args.sort)
+    if args.json {
+        std.sys.Stdio.write_out("${json(reg.names, languages, found.rows)}\n")?
+    } else if args.files {
+        std.sys.Stdio.write_out(table("File", file_rows(found.rows, args.sort), false))?
+    } else {
+        std.sys.Stdio.write_out(table("Language", languages, true))?
+    }
+    for e in found.errors { std.sys.Stdio.eprintln("bloodline: $e") }
+    if found.errors.is_empty() { 0 } else { 1 }
 }

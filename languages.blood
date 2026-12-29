@@ -1,0 +1,309 @@
+/// The language table, and which entry a file belongs to.
+namespace bloodline
+
+/// `exts`, `files` and `shebangs` are space-separated, `exts` without the dot. A file's name is
+/// looked up as written and then in lowercase, so an uppercase entry matches only itself.
+pub struct Language {
+    pub name: str,
+    pub tokens: fn() -> Vec<Token>,
+    pub exts: str = "",
+    pub files: str = "",
+    pub shebangs: str = "",
+    pub leave: str = "",
+}
+
+priv fn lang(name: str, tokens: fn() -> Vec<Token>, exts: str) -> Language {
+    Language { name: name.clone(), tokens, exts: exts.clone() }
+}
+
+pub fn all_languages() -> Vec<Language> {
+    [
+        lang("Ada", ada, "ada adb ads"),
+        lang("Apex", quotes_c, "apex"),
+        lang("Arduino", cpp, "ino"),
+        lang("Assembly", assembly, "asm s nasm"),
+        lang("Astro", astro, "astro"),
+        Language { shebangs: "awk gawk mawk", ..lang("AWK", hash_quotes, "awk") },
+        lang("Batch", batch, "bat cmd"),
+        Language { files: "BUILD WORKSPACE build.bazel workspace.bazel module.bazel", ..lang("Bazel", python, "bzl bazel star") },
+        lang("Blood", blood, "blood"),
+        lang("C", c_like, "c ec pgc"),
+        lang("C Header", cpp, "h"),
+        lang("C#", csharp, "cs csx cake"),
+        lang("C++", cpp, "C cpp cc cxx c++ cppm ixx mpp tcc tpp ipp inl"),
+        lang("C++ Header", cpp, "H hpp hh hxx h++"),
+        lang("Clojure", lisp, "clj cljs cljc edn"),
+        Language { files: "cmakelists.txt", ..lang("CMake", cmake, "cmake") },
+        lang("Common Lisp", lisp, "lisp lsp cl asd"),
+        lang("Crystal", ruby, "cr"),
+        lang("CSS", css, "css"),
+        lang("CSV", plain, "csv tsv"),
+        lang("CUDA", cpp, "cu cuh"),
+        lang("Cython", python, "pyx pxd pxi"),
+        lang("D", d_lang, "d di"),
+        lang("Dart", dart, "dart"),
+        Language { files: "dockerfile containerfile", ..lang("Dockerfile", hash_line, "dockerfile containerfile") },
+        lang("EJS", erb, "ejs"),
+        Language { shebangs: "elixir", ..lang("Elixir", elixir, "ex exs") },
+        lang("Elm", haskell, "elm"),
+        lang("Emacs Lisp", lisp, "el"),
+        lang("ERB", erb, "erb rhtml"),
+        Language { shebangs: "escript", ..lang("Erlang", erlang, "erl hrl") },
+        lang("F#", fsharp, "fs fsi fsx fsscript"),
+        Language { shebangs: "fish", ..lang("Fish", shell, "fish") },
+        lang("Fortran", fortran, "f90 f95 f03 f08 f18"),
+        lang("Fortran (fixed form)", fortran_fixed, "f for ftn f77 pfo"),
+        lang("GDScript", python, "gd"),
+        lang("Gleam", slash_quotes, "gleam"),
+        lang("GLSL", c_like, "glsl vert frag geom tesc tese comp"),
+        lang("Go", go, "go"),
+        Language { files: "go.mod go.work", ..lang("Go Module", slash_lines, "") },
+        lang("Gradle", groovy, "gradle"),
+        lang("GraphQL", graphql, "graphql gql graphqls"),
+        Language { shebangs: "groovy", files: "jenkinsfile", ..lang("Groovy", groovy, "groovy gvy gsh") },
+        lang("Handlebars", handlebars, "hbs handlebars mustache"),
+        Language { shebangs: "runhaskell runghc stack", ..lang("Haskell", haskell, "hs lhs hsc") },
+        lang("HCL", hcl, "hcl nomad"),
+        lang("HLSL", c_like, "hlsl hlsli fx fxh cginc"),
+        lang("HTML", html, "html htm xhtml"),
+        lang("INI", semicolon_line, "ini cfg conf"),
+        lang("Java", java, "java"),
+        Language { shebangs: "node nodejs", files: "jakefile", ..lang("JavaScript", javascript, "js mjs cjs") },
+        lang("Jinja", jinja, "jinja jinja2 j2 njk twig liquid"),
+        lang("JSON", plain, "json webmanifest geojson topojson jsonl ndjson"),
+        lang("JSON with Comments", quotes_c, "jsonc json5 code-workspace"),
+        lang("JSX", javascript, "jsx"),
+        Language { shebangs: "julia", ..lang("Julia", julia, "jl") },
+        lang("Jupyter Notebook", plain, "ipynb"),
+        Language { files: "justfile .justfile", ..lang("Just", hash_line, "just") },
+        Language { shebangs: "kotlin", ..lang("Kotlin", kotlin, "kt kts") },
+        lang("LESS", scss, "less"),
+        Language { shebangs: "lua luajit", ..lang("Lua", lua, "lua luau rockspec") },
+        Language { files: "makefile gnumakefile bsdmakefile kbuild", ..lang("Makefile", hash_line, "mk mak make") },
+        lang("Markdown", markdown, "md markdown mdown mkd"),
+        lang("MATLAB", matlab, "mlx"),
+        lang("MDX", mdx, "mdx"),
+        Language { files: "meson.build meson_options.txt meson.options", ..lang("Meson", python, "") },
+        lang("Metal", cpp, "metal"),
+        lang("Mojo", python, "mojo"),
+        lang("Nim", nim, "nim nims nimble"),
+        lang("Nix", nix, "nix"),
+        lang("Objective-C", c_like, "m"),
+        lang("Objective-C++", cpp, "mm"),
+        Language { shebangs: "ocaml ocamlrun", ..lang("OCaml", ocaml, "ml mli mll mly") },
+        lang("Odin", go_nested, "odin"),
+        lang("Pascal", pascal, "pas dpr dpk lpr"),
+        Language { shebangs: "perl", ..lang("Perl", perl, "pl pm t") },
+        Language { shebangs: "php", ..lang("PHP", php, "php phtml php3 php4 php5 phps") },
+        Language { leave: "?>", ..lang(PHP_CODE, php_code, "") },
+        lang("PowerShell", powershell, "ps1 psm1 psd1"),
+        lang("Prisma", slash_quotes, "prisma"),
+        lang("Prolog", prolog, "prolog"),
+        lang("Properties", properties, "properties"),
+        lang("Protocol Buffers", proto, "proto"),
+        lang("Puppet", hash_quotes, "pp"),
+        lang("PureScript", haskell, "purs"),
+        Language { shebangs: "python python2 python3 pypy pypy3 uv", files: "sconstruct sconscript wscript", ..lang("Python", python, "py pyw pyi") },
+        Language { shebangs: "rscript", ..lang("R", r_lang, "r") },
+        Language { shebangs: "racket", ..lang("Racket", lisp, "rkt") },
+        lang("reStructuredText", plain, "rst"),
+        Language { shebangs: "ruby jruby macruby", files: "rakefile gemfile vagrantfile podfile fastfile appfile brewfile guardfile capfile", ..lang("Ruby", ruby, "rb rake gemspec podspec ru") },
+        Language { shebangs: "rust-script", ..lang("Rust", rust, "rs") },
+        lang("Sass", scss, "sass"),
+        Language { shebangs: "scala", ..lang("Scala", scala, "scala sc sbt") },
+        lang("Scheme", lisp, "scm ss sld"),
+        lang("SCSS", scss, "scss"),
+        Language { shebangs: "sh bash zsh dash ksh ash", files: "pkgbuild .bashrc .zshrc .profile .bash_profile .zprofile .zshenv", ..lang("Shell", shell, "sh bash zsh ksh bats ebuild command") },
+        lang("Solidity", quotes_c, "sol"),
+        lang("SQL", sql, "sql ddl dml psql"),
+        lang("Svelte", component, "svelte"),
+        lang("SVG", xml, "svg"),
+        Language { shebangs: "swift", ..lang("Swift", swift, "swift") },
+        Language { shebangs: "tclsh wish expect", ..lang("Tcl", hash_line, "tcl tk exp") },
+        lang("Terraform", hcl, "tf tfvars"),
+        lang("TeX", tex, "tex sty cls ltx"),
+        lang("Text", plain, "txt text"),
+        lang("Thrift", thrift, "thrift"),
+        lang("TOML", toml, "toml"),
+        lang("TSX", javascript, "tsx"),
+        Language { shebangs: "deno bun ts-node tsx", ..lang("TypeScript", javascript, "ts mts cts") },
+        lang("V", quotes_c, "vsh"),
+        lang("Vala", java, "vala vapi"),
+        lang("Verilog", verilog, "v vh"),
+        lang("SystemVerilog", verilog, "sv svh"),
+        lang("VHDL", ada, "vhd vhdl"),
+        Language { files: ".vimrc _vimrc vimrc", ..lang("Vim Script", vim, "vim") },
+        lang("Visual Basic", basic, "vb vbs bas frm"),
+        lang("Vue", component, "vue"),
+        lang("WebAssembly Text", wat, "wat wast"),
+        lang("WGSL", nested_c, "wgsl"),
+        lang("XAML", xml, "xaml axaml"),
+        lang("XML", xml, "xml xsd xsl xslt plist csproj vbproj fsproj vcxproj props targets resx storyboard xib rss atom wsdl"),
+        lang("YAML", hash_line, "yaml yml"),
+        lang("Zig", zig, "zig zon"),
+    ]
+}
+
+/// The table ready to use: every grammar compiled, every name indexed.
+pub struct Registry {
+    pub names: Vec<str>,
+    pub grammars: Vec<Grammar>,
+    priv exts: Map<Vec<u8>, u64>,
+    priv files: Map<Vec<u8>, u64>,
+    priv shebangs: Map<Vec<u8>, u64>,
+    /// Entries whose extension several languages share.
+    priv shared: Shared,
+}
+
+@derive(Copy)
+priv struct Shared {
+    priv objective_c: u64 = 0, priv matlab: u64 = 0, priv typescript: u64 = 0, priv xml: u64 = 0,
+    priv perl: u64 = 0, priv prolog: u64 = 0, priv d: u64 = 0, priv makefile: u64 = 0,
+}
+
+pub fn Registry.new() -> Registry {
+    let table = all_languages()
+    let r = Registry {
+        names: [], grammars: Vec.with_capacity(table.len()), exts: Map.new(), files: Map.new(),
+        shebangs: Map.new(),
+        shared: Shared {},
+    }
+    for i in 0..table.len() {
+        let tokens = table[i].tokens
+        r.names.push(table[i].name.clone())
+        r.grammars.push(Grammar.new(tokens(), Word.of(table[i].leave)))
+        index_words(mut r.exts, table[i].exts, i)
+        index_words(mut r.files, table[i].files, i)
+        index_words(mut r.shebangs, table[i].shebangs, i)
+    }
+    r.link_children()
+    r.shared = Shared {
+        objective_c: r.must_find("Objective-C"), matlab: r.must_find("MATLAB"),
+        typescript: r.must_find("TypeScript"), xml: r.must_find("XML"), perl: r.must_find("Perl"),
+        prolog: r.must_find("Prolog"), d: r.must_find("D"), makefile: r.must_find("Makefile"),
+    }
+    r
+}
+
+priv fn index_words(mut map: Map<Vec<u8>, u64>, words: str, value: u64) {
+    if words.is_empty() { return }
+    for w in words.split(" ") { map.insert(std.bytes.of_str(w), value) }
+}
+
+pub fn Registry.find(r: Registry, name: str) -> Option<u64> {
+    for i in 0..r.names.len() {
+        if r.names[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Registry.must_find(r: Registry, name: str) -> u64 {
+    let found = r.find(name)
+    assert found is .Some(_)
+    found ?? 0
+}
+
+/// Points every embedding token at the grammar of its child language, and widens the parent's
+/// byte class so that one set of masks serves both.
+priv fn Registry.link_children(mut r: Registry) {
+    for i in 0..r.grammars.len() {
+        for k in 0..r.grammars[i].tokens.len() {
+            let child = r.grammars[i].tokens[k].child
+            if child is .None { continue }
+            let at = r.must_find(child.language())
+            r.grammars[i].children[k] = at
+            let class = r.grammars[at].class
+            for n in 0..16 { r.grammars[i].class[n] = r.grammars[i].class[n] | class[n] }
+        }
+    }
+}
+
+/// What a file name says about its language.
+@derive(Copy, Eq, Show)
+pub enum Match {
+    Known { lang: u64 },
+    /// No extension: only a `#!` line can tell.
+    Shebang,
+    Unknown,
+}
+
+/// The language of a file called `name`. `scratch` is reused between calls.
+pub fn Registry.match_name(r: Registry, name: [u8], mut scratch: std.bytes.Bytes) -> Match {
+    let dot = std.bytes.rfind_byte(name, '.')
+    let folded = has_upper(name)
+    if folded {
+        scratch.clear()
+        for b in name { scratch.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
+    }
+    // A whole name says more than an extension: `CMakeLists.txt` is not text.
+    if value_of(r.files, name) is .Some(lang) { return .Known(lang) }
+    if folded && value_of(r.files, scratch) is .Some(lang) { return .Known(lang) }
+    let .Some(at) = dot else { return .Shebang }
+    if value_of(r.exts, name[at + 1..name.len()]) is .Some(lang) { return .Known(lang) }
+    if folded && value_of(r.exts, scratch.view_range(at + 1, scratch.len())) is .Some(lang) { return .Known(lang) }
+    .Unknown
+}
+
+priv fn value_of(map: Map<Vec<u8>, u64>, key: [u8]) -> Option<u64> {
+    let i = map.index_of_slice_opt(key)?
+    .Some(map.values_view()[i])
+}
+
+priv fn has_upper(name: [u8]) -> bool {
+    for b in name { if b >= 'A' && b <= 'Z' { return true } }
+    false
+}
+
+/// The language a `#!` line names, such as `#!/usr/bin/env -S python3 -u`.
+pub fn Registry.match_shebang(r: Registry, text: [u8]) -> Option<u64> {
+    if text.len() < 3 || text[0] != '#' || text[1] != '!' { return .None }
+    let line = text[2..std.bytes.find_byte(text, 2, text.len(), '\n')]
+    let at: u64 = 0
+    while at < line.len() {
+        while at < line.len() && line[at] <= 32 { at += 1 }
+        let from = at
+        while at < line.len() && line[at] > 32 {
+            if line[at] == '/' { from = at + 1 }
+            at += 1
+        }
+        let word = line[from..at]
+        // `env` takes options and `NAME=value` pairs before the interpreter.
+        let passed = word.len() == 0 || word[0] == '-' || std.bytes.eq(word, "env")
+            || std.bytes.find_byte(word, 0, word.len(), '=') < word.len()
+        if passed { continue }
+        if value_of(r.shebangs, word) is .Some(lang) { return .Some(lang) }
+        // `python3.12` and `ruby2.7` name a version of an interpreter.
+        let end = word.len()
+        while end > 0 && ((word[end - 1] >= '0' && word[end - 1] <= '9') || word[end - 1] == '.') { end -= 1 }
+        return value_of(r.shebangs, word[0..end])
+    }
+    .None
+}
+
+/// How much of a file the content checks of [[Registry.refine]] read.
+priv const REFINE_BYTES: u64 = 4096
+
+/// Corrects `lang` for the few extensions that several languages share.
+pub fn Registry.refine(r: Registry, lang: u64, text: [u8]) -> u64 {
+    let head = text[0..std.num.min(text.len(), REFINE_BYTES)]
+    let s = r.shared
+    if lang == s.objective_c {
+        // `.m`: MATLAB comments start with `%`, which never starts a line of Objective-C.
+        let objective_c = has(head, "#import") || has(head, "#include") || has(head, "@interface")
+            || has(head, "@implementation") || has(head, "@import") || has(head, "//") || has(head, "/*")
+        if !objective_c && (has(head, "%") || has(head, "function ") || has(head, "end\n")) { return s.matlab }
+    } else if lang == s.typescript {
+        // `.ts`: Qt Linguist translations are XML.
+        if std.bytes.starts_with(head, "<?xml") || std.bytes.starts_with(head, "<!DOCTYPE TS") { return s.xml }
+    } else if lang == s.perl {
+        if has(head, ":- ") && !has(head, "use strict") && !has(head, "sub ") { return s.prolog }
+    } else if lang == s.d {
+        // `.d`: compilers write make rules there.
+        if has(head[0..std.bytes.find_byte(head, 0, head.len(), '\n')], ".o:") { return s.makefile }
+    }
+    lang
+}
+
+priv fn has(text: [u8], word: str) -> bool {
+    std.bytes.find(text, 0, text.len(), word) < text.len()
+}

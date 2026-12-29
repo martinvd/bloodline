@@ -1,0 +1,145 @@
+/// The bitmap half of the counter: 64 source bytes become three `u64` masks, and lines are
+/// counted from those masks with one addition per block instead of a loop over lines.
+namespace bloodline
+
+/// Bit `i` describes source byte `64 * index + i`.
+@derive(Copy)
+pub struct Block {
+    /// The byte is `\n`.
+    pub nl: u64,
+    /// The byte is neither whitespace nor, once the lexer ran, inside a comment.
+    pub code: u64,
+    /// The byte may start or end a token of the grammar.
+    pub cand: u64,
+}
+
+/// Zero bytes the reader keeps after the text, so a wide load never runs off its end.
+pub const PAD: u64 = 64
+
+/// One bit per high nibble; bytes from 128 up are in no class.
+priv const HIGH: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/// `table` in each of the four 16-byte lanes a wide swizzle reads.
+priv fn in_every_lane(table: [u8; 16]) -> simd<u8, 64> {
+    let wide: [u8; 64] = [0u8; 64]
+    for i in 0..64 { wide[i] = table[i & 15] }
+    std.simd.u8x64.from_array(wide)
+}
+
+/// Fills `blocks` for `data[0..n]` and answers how many of its lines hold more than whitespace.
+/// `data` carries [[PAD]] zero bytes past `n`. One extra block of ones ends every search.
+@overflow(wrap)
+pub fn build_masks(data: [u8], n: u64, class: [u8; 16], mut blocks: Vec<Block>) -> u64
+    requires n + PAD <= data.len()
+{
+    let count = (n + 63) / 64
+    if blocks.len() < count + 1 {
+        // Grown with room to spare: a worker keeps this buffer for every file it reads.
+        blocks = Vec.filled(count + count / 2 + 1, Block { nl: 0, code: 0, cand: 0 })
+    }
+    let out = blocks.view_of_mut()
+    let low = in_every_lane(class)
+    let high = in_every_lane(HIGH)
+    let newline = std.simd.u8x64.splat('\n')
+    let space = std.simd.u8x64.splat(32)
+    let nibble = std.simd.u8x64.splat(15)
+    let zero = std.simd.u8x64.splat(0)
+    let filled: u64 = 0
+    let open: bool = false
+    for i in 0..count {
+        let v = std.simd.u8x64.load(data, i * 64)
+        let nl = std.simd.boolx64.bitmask(v == newline)
+        let code = std.simd.boolx64.bitmask(v > space)
+        let hit = std.simd.u8x64.swizzle(low, v & nibble) & std.simd.u8x64.swizzle(high, v >> 4)
+        out[i] = Block { nl, code, cand: std.simd.boolx64.bitmask(hit != zero) }
+        let (sum, carry) = std.u64.carrying_add(~nl, code, open)
+        open = carry
+        filled += std.u64.popcount(sum & nl)
+    }
+    out[count] = Block { nl: std.u64.MAX, code: 0, cand: std.u64.MAX }
+    if open { filled + 1 } else { filled }
+}
+
+/// The lines with a `code` bit left, over the `count` blocks of the text.
+///
+/// Within a block, `~nl` is a run of ones per line. Adding a line's code bits to its run carries
+/// into the newline's own (zero) bit exactly when there is at least one, and never further, so
+/// `sum & nl` has one bit per line with code. The carry out of bit 63 is the same fact for the
+/// line that continues in the next block.
+@overflow(wrap)
+pub fn count_code_lines(blocks: [Block], count: u64) -> u64 {
+    let lines: u64 = 0
+    let open: bool = false
+    for i in 0..count {
+        let nl = blocks[i].nl
+        let (sum, carry) = std.u64.carrying_add(~nl, blocks[i].code, open)
+        open = carry
+        lines += std.u64.popcount(sum & nl)
+    }
+    if open { lines + 1 } else { lines }
+}
+
+pub fn count_newlines(blocks: [Block], count: u64) -> u64 {
+    let total: u64 = 0
+    for i in 0..count { total += std.u64.popcount(blocks[i].nl) }
+    total
+}
+
+/// The first token candidate in `p..end`, or `end`.
+@inline
+@overflow(wrap)
+pub fn next_cand(blocks: [Block], p: u64, end: u64) -> u64 {
+    if p >= end { return end }
+    let i = p >> 6
+    let w = blocks[i].cand & (std.u64.MAX << (p & 63))
+    while w == 0 {
+        i += 1
+        w = blocks[i].cand
+    }
+    let at = (i << 6) + std.u64.trailing_zeros(w)
+    if at < end { at } else { end }
+}
+
+/// The first newline in `p..end`, or `end`.
+@inline
+@overflow(wrap)
+pub fn next_newline(blocks: [Block], p: u64, end: u64) -> u64 {
+    if p >= end { return end }
+    let i = p >> 6
+    let w = blocks[i].nl & (std.u64.MAX << (p & 63))
+    while w == 0 {
+        i += 1
+        w = blocks[i].nl
+    }
+    let at = (i << 6) + std.u64.trailing_zeros(w)
+    if at < end { at } else { end }
+}
+
+/// The last byte before `p` that is neither whitespace nor in a comment.
+pub fn prev_code(blocks: [Block], p: u64) -> Option<u64> {
+    let i = p >> 6
+    let w = blocks[i].code & ((1u64 << (p & 63)) - 1)
+    while w == 0 {
+        if i == 0 { return .None }
+        i -= 1
+        w = blocks[i].code
+    }
+    .Some((i << 6) + 63 - std.u64.leading_zeros(w))
+}
+
+/// Takes `from..to` out of the code mask.
+@overflow(wrap)
+pub fn clear_code(mut blocks: [Block], from: u64, to: u64) {
+    if from >= to { return }
+    let first = from >> 6
+    let last = (to - 1) >> 6
+    let head = std.u64.MAX << (from & 63)
+    let tail = std.u64.MAX >> (63 - ((to - 1) & 63))
+    if first == last {
+        blocks[first].code &= ~(head & tail)
+        return
+    }
+    blocks[first].code &= ~head
+    for i in first + 1..last { blocks[i].code = 0 }
+    blocks[last].code &= ~tail
+}

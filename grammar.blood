@@ -1,0 +1,514 @@
+/// How a language's comments and strings look, as data the lexer reads.
+namespace bloodline
+
+/// Up to eight literal bytes, held as one masked little-endian word so a match is one compare.
+@derive(Copy)
+pub struct Word { pub key: u64, pub mask: u64, pub len: u64 }
+
+pub const NO_WORD: Word = Word { key: 0, mask: 0, len: 0 }
+
+pub fn Word.of(text: str) -> Word requires text.len() <= 8 {
+    let key: u64 = 0
+    let mask: u64 = 0
+    for i in 0..text.len() {
+        key |= text.byte(i).to_u64() << (i * 8)
+        mask |= 255u64 << (i * 8)
+    }
+    Word { key, mask, len: text.len() }
+}
+
+/// The byte a word starts with (`0` for the empty word).
+pub fn Word.first(w: Word) -> u8 { (w.key & 255).to_u8() }
+
+/// What an opening token starts.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// A comment up to the end of the line (or up to `close`, when that comes first).
+    Line,
+    /// A comment up to `close`.
+    Block,
+    /// A comment whose last line is the one starting with `close`, as in `=begin` / `=end`.
+    Paragraph,
+    /// A string up to `close`.
+    Str,
+    /// A character literal, or a lone quote such as a Rust lifetime.
+    Char,
+    /// `span` bytes that open nothing, such as an escaped quote outside a string.
+    Skip,
+    /// The rest of the line is string content (Zig `\\`).
+    LineStr,
+    /// A `/regex/`, when a value can start here.
+    Regex,
+    /// `%w[...]`, `%r{...}` and the other percent literals of Ruby.
+    Percent,
+    /// Everything after it is data, as after `__END__`.
+    Tail,
+    /// `<<EOF`, up to the line that holds only the delimiter.
+    Heredoc,
+    /// `r#"..."#`
+    RustRaw,
+    /// `R"x(...)x"`
+    CppRaw,
+    /// `@"..."` and `"""..."""` with any number of quotes.
+    CsharpRaw,
+    /// `#"..."#`
+    SwiftRaw,
+    /// `[==[ ... ]==]` as a string.
+    LongStr,
+    /// `--[==[ ... ]==]` as a comment.
+    LongComment,
+    /// Nix `''...''`
+    NixStr,
+    /// A region in another language, up to `close`.
+    Embed,
+    /// A region in another language that ends where that language's own lexer says so.
+    EmbedLexed,
+}
+
+/// The language of an embedded region.
+@derive(Copy, Eq, Show)
+pub enum Child { None, JavaScript, TypeScript, Css, Scss, Php }
+
+/// The entry of the language table a region is lexed with.
+pub fn Child.language(c: Child) -> str {
+    match c {
+        .None => "",
+        .JavaScript => "JavaScript",
+        .TypeScript => "TypeScript",
+        .Css => "CSS",
+        .Scss => "SCSS",
+        .Php => PHP_CODE,
+    }
+}
+
+/// The grammar between `<?php` and `?>`, a table entry no file maps to.
+pub const PHP_CODE: str = "PHP code"
+
+/// Where on a line a token counts.
+@derive(Copy, Eq, Show)
+pub enum Place {
+    Any,
+    /// Only whitespace before it on its line.
+    LineStart,
+    /// At the very first column.
+    Column0,
+    /// After whitespace or a shell separator.
+    WordStart,
+    /// Not the character literal `?"` of Ruby and Elixir.
+    NotAfterQuery,
+}
+
+pub struct Token {
+    pub open: Word,
+    pub kind: Kind,
+    pub place: Place = Place.Any,
+    pub close: Word = NO_WORD,
+    /// The byte that escapes the next one (`0` for none).
+    pub esc: u8 = 0,
+    /// Whether a string may run past its line.
+    pub multi: bool = false,
+    /// Whether a doubled `close` is a literal quote.
+    pub doubled: bool = false,
+    /// What opens embedded code inside the string, and the byte that ends it.
+    pub interp: Word = NO_WORD,
+    pub interp_close: u8 = 0,
+    /// Whether a block comment nests, or a line comment continues after a trailing backslash.
+    pub nests: bool = false,
+    pub span: u64 = 0,
+    /// Whether spaces may stand between `<<` and a heredoc's word.
+    pub spaced: bool = false,
+    pub child: Child = Child.None,
+}
+
+/// A language's tokens, indexed by first byte, with the byte class SIMD searches for.
+pub struct Grammar {
+    pub tokens: Vec<Token>,
+    /// Per byte: `0`, or one more than the index of the first token starting with it.
+    pub first: [u8; 256],
+    /// Low-nibble half of the class table: bit `h` is set when `h << 4 | nibble` is in the class.
+    pub class: [u8; 16],
+    /// Leaves an [[Kind.EmbedLexed]] region.
+    pub leave: Word,
+    /// Per token: the index of its child grammar.
+    pub children: Vec<u64>,
+}
+
+pub fn Grammar.new(move tokens: Vec<Token>, leave: Word) -> Grammar {
+    let sorted = tokens
+    // Longest first within a byte; the sort is stable, so equal lengths keep their listed order.
+    sorted.sort_by { (a: Token, b: Token) -> Ordering =>
+        let by_byte = a.open.first().cmp(b.open.first())
+        if by_byte is .Equal { b.open.len.cmp(a.open.len) } else { by_byte }
+    }
+    let g = Grammar { tokens: sorted, first: [0u8; 256], class: [0u8; 16], leave, children: [] }
+    if leave.len > 0 { g.include(leave.first()) }
+    for i in 0..g.tokens.len() {
+        let open = g.tokens[i].open.first()
+        if g.first[open.to_u64()] == 0 { g.first[open.to_u64()] = (i + 1).to_u8() }
+        g.include(open)
+        if g.tokens[i].kind is .Str {
+            let (close, esc, hole) = (g.tokens[i].close.first(), g.tokens[i].esc, g.tokens[i].interp)
+            g.include(close)
+            if esc != 0 { g.include(esc) }
+            if hole.len > 0 { g.include(hole.first()) }
+        }
+        g.children.push(0)
+    }
+    g
+}
+
+/// Adds ASCII byte `b` to the class SIMD searches for.
+priv fn Grammar.include(mut g: Grammar, b: u8) requires b < 128 {
+    let at = (b & 15).to_u64()
+    g.class[at] = g.class[at] | (1u8 << (b >> 4))
+}
+
+// Token builders. Each one names a shape several languages share.
+
+priv fn line(open: str) -> Token { Token { open: Word.of(open), kind: .Line } }
+priv fn line_at(open: str, place: Place) -> Token { Token { place, ..line(open) } }
+priv fn block(open: str, close: str) -> Token {
+    Token { open: Word.of(open), kind: .Block, close: Word.of(close) }
+}
+priv fn nested(open: str, close: str) -> Token { Token { nests: true, ..block(open, close) } }
+/// A string with backslash escapes that ends on its line.
+priv fn quoted(q: str) -> Token {
+    Token { open: Word.of(q), kind: .Str, close: Word.of(q), esc: '\\' }
+}
+/// A string with backslash escapes that may span lines.
+priv fn long(q: str) -> Token { Token { multi: true, ..quoted(q) } }
+/// A string without escapes that may span lines.
+priv fn raw(q: str) -> Token { Token { esc: 0, ..long(q) } }
+/// A string that writes its own quote twice, as SQL does.
+priv fn doubled(q: str) -> Token { Token { doubled: true, ..raw(q) } }
+priv fn holes(move t: Token, open: str, close: u8) -> Token {
+    Token { interp: Word.of(open), interp_close: close, ..t }
+}
+priv fn special(open: str, kind: Kind) -> Token { Token { open: Word.of(open), kind } }
+priv fn skip(open: str, span: u64) -> Token { Token { span, ..special(open, .Skip) } }
+priv fn chars() -> Token { special("'", .Char) }
+priv fn paragraph(open: str, close: str) -> Token {
+    Token { kind: .Paragraph, place: .Column0, ..block(open, close) }
+}
+priv fn embed(open: str, close: str, child: Child) -> Token {
+    Token { kind: .Embed, child, ..block(open, close) }
+}
+
+priv fn slashes() -> Vec<Token> { [line("//"), block("/*", "*/")] }
+priv fn nested_slashes() -> Vec<Token> { [line("//"), nested("/*", "*/")] }
+
+pub fn plain() -> Vec<Token> { [] }
+
+pub fn c_like() -> Vec<Token> {
+    [Token { nests: true, ..line("//") }, block("/*", "*/"), quoted("\""), chars()]
+}
+pub fn cpp() -> Vec<Token> {
+    let t = c_like()
+    t.push(special("\"", .CppRaw))
+    // The raw form is tried first: same length, so list order decides.
+    let last = t.len() - 1
+    t.swap(2, last)
+    t
+}
+pub fn java() -> Vec<Token> {
+    let t = slashes()
+    t.push(long("\"\"\""))
+    t.push(quoted("\""))
+    t.push(chars())
+    t
+}
+pub fn quotes_c() -> Vec<Token> {
+    let t = slashes()
+    t.push(quoted("\""))
+    t.push(quoted("'"))
+    t
+}
+pub fn csharp() -> Vec<Token> {
+    let t = slashes()
+    t.push(special("\"", .CsharpRaw))
+    t.push(quoted("\""))
+    t.push(chars())
+    t
+}
+pub fn kotlin() -> Vec<Token> {
+    let t = nested_slashes()
+    t.push(holes(raw("\"\"\""), "$${", '}'))
+    t.push(holes(quoted("\""), "$${", '}'))
+    t.push(chars())
+    t
+}
+pub fn scala() -> Vec<Token> {
+    let t = nested_slashes()
+    t.push(raw("\"\"\""))
+    t.push(quoted("\""))
+    t.push(chars())
+    t
+}
+pub fn groovy() -> Vec<Token> {
+    let t = slashes()
+    t.push(long("\"\"\""))
+    t.push(long("'''"))
+    t.push(quoted("\""))
+    t.push(quoted("'"))
+    t
+}
+pub fn dart() -> Vec<Token> {
+    let t = nested_slashes()
+    t.push(holes(long("\"\"\""), "$${", '}'))
+    t.push(holes(long("'''"), "$${", '}'))
+    t.push(holes(quoted("\""), "$${", '}'))
+    t.push(holes(quoted("'"), "$${", '}'))
+    t
+}
+pub fn swift() -> Vec<Token> {
+    let t = nested_slashes()
+    t.push(special("#\"", .SwiftRaw))
+    t.push(special("##", .SwiftRaw))
+    t.push(holes(long("\"\"\""), "\\(", ')'))
+    t.push(holes(quoted("\""), "\\(", ')'))
+    t
+}
+pub fn go() -> Vec<Token> {
+    let t = slashes()
+    t.push(quoted("\""))
+    t.push(raw("`"))
+    t.push(chars())
+    t
+}
+pub fn rust() -> Vec<Token> {
+    let t = nested_slashes()
+    t.push(special("\"", .RustRaw))
+    t.push(long("\""))
+    t.push(chars())
+    t
+}
+pub fn blood() -> Vec<Token> {
+    [
+        line("//"), special("\"", .RustRaw), holes(long("\"\"\""), "$${", '}'),
+        holes(quoted("\""), "$${", '}'), chars(),
+    ]
+}
+pub fn zig() -> Vec<Token> { [line("//"), special("\\\\", .LineStr), quoted("\""), chars()] }
+pub fn javascript() -> Vec<Token> {
+    let t = quotes_c()
+    t.push(holes(long("`"), "$${", '}'))
+    t.push(special("/", .Regex))
+    t
+}
+pub fn css() -> Vec<Token> { [block("/*", "*/"), quoted("\""), quoted("'")] }
+pub fn scss() -> Vec<Token> { quotes_c() }
+pub fn proto() -> Vec<Token> { quotes_c() }
+/// `'` is part of a number there (`8'hff`), so it opens nothing.
+pub fn verilog() -> Vec<Token> { [line("//"), block("/*", "*/"), quoted("\"")] }
+pub fn slash_quotes() -> Vec<Token> { [line("//"), long("\"")] }
+pub fn nested_c() -> Vec<Token> { nested_slashes() }
+pub fn go_nested() -> Vec<Token> {
+    let t = go()
+    t[1].nests = true
+    t
+}
+pub fn d_lang() -> Vec<Token> {
+    let t = slashes()
+    t.push(nested("/+", "+/"))
+    t.push(long("\""))
+    t.push(raw("`"))
+    t.push(chars())
+    t
+}
+pub fn wat() -> Vec<Token> { [line(";;"), nested("(;", ";)"), quoted("\"")] }
+pub fn thrift() -> Vec<Token> {
+    let t = quotes_c()
+    t.push(line("#"))
+    t
+}
+pub fn hcl() -> Vec<Token> {
+    [
+        line("//"), line("#"), block("/*", "*/"), holes(quoted("\""), "$${", '}'),
+        special("<<", .Heredoc),
+    ]
+}
+pub fn php_code() -> Vec<Token> {
+    [
+        Token { close: Word.of("?>"), ..line("//") }, Token { close: Word.of("?>"), ..line("#") },
+        skip("#[", 2), block("/*", "*/"), long("\""), long("'"), special("<<<", .Heredoc),
+    ]
+}
+pub fn python() -> Vec<Token> {
+    [line("#"), long("\"\"\""), long("'''"), quoted("\""), quoted("'")]
+}
+pub fn hash_quotes() -> Vec<Token> { [line("#"), quoted("\""), quoted("'")] }
+pub fn hash_line() -> Vec<Token> { [line_at("#", .LineStart)] }
+pub fn semicolon_line() -> Vec<Token> { [line_at("#", .LineStart), line_at(";", .LineStart)] }
+pub fn properties() -> Vec<Token> { [line_at("#", .LineStart), line_at("!", .LineStart)] }
+pub fn toml() -> Vec<Token> {
+    [line("#"), long("\"\"\""), raw("'''"), quoted("\""), Token { esc: 0, ..quoted("'") }]
+}
+pub fn ruby() -> Vec<Token> {
+    [
+        Token { place: .NotAfterQuery, ..line("#") }, paragraph("=begin", "\n=end"),
+        Token { place: .NotAfterQuery, ..holes(long("\""), "#{", '}') },
+        Token { place: .NotAfterQuery, ..long("'") },
+        Token { place: .NotAfterQuery, ..holes(long("`"), "#{", '}') },
+        // Match variables, not quotes.
+        skip("$$'", 2), skip("$$\"", 2), skip("$$`", 2),
+        special("<<", .Heredoc),
+        Token { place: .NotAfterQuery, multi: true, ..special("/", .Regex) },
+        Token { place: .NotAfterQuery, ..special("%", .Percent) },
+        Token { place: .Column0, ..special("__END__", .Tail) },
+    ]
+}
+pub fn shell() -> Vec<Token> {
+    [
+        line_at("#", .WordStart), skip("\\", 2), skip("<<<", 3), Token { spaced: true, ..special("<<", .Heredoc) },
+        holes(long("\""), "$$(", ')'), Token { open: Word.of("$$'"), ..long("'") }, raw("'"),
+    ]
+}
+pub fn perl() -> Vec<Token> {
+    let t: Vec<Token> = [
+        line_at("#", .WordStart), skip("\\", 2), quoted("\""), quoted("'"),
+        special("<<", .Heredoc), special("/", .Regex), skip("$$'", 2), skip("$$\"", 2), skip("$$`", 2),
+        Token { place: .Column0, ..special("__END__", .Tail) },
+        Token { place: .Column0, ..special("__DATA__", .Tail) },
+    ]
+    for open in ["=pod", "=head", "=over", "=item", "=back", "=for", "=begin", "=encodin"] {
+        t.push(paragraph(open, "\n=cut"))
+    }
+    t
+}
+pub fn r_lang() -> Vec<Token> { [line("#"), long("\""), long("'")] }
+pub fn julia() -> Vec<Token> {
+    [line("#"), nested("#=", "=#"), long("\"\"\""), long("\""), chars()]
+}
+pub fn elixir() -> Vec<Token> {
+    [
+        line("#"), holes(long("\"\"\""), "#{", '}'),
+        Token { place: .NotAfterQuery, ..holes(long("\""), "#{", '}') },
+        Token { place: .NotAfterQuery, ..quoted("'") },
+    ]
+}
+pub fn nim() -> Vec<Token> {
+    [line("#"), nested("#[", "]#"), raw("\"\"\""), quoted("\""), chars()]
+}
+pub fn nix() -> Vec<Token> {
+    [line("#"), block("/*", "*/"), holes(long("\""), "$${", '}'), special("''", .NixStr)]
+}
+pub fn cmake() -> Vec<Token> { [line("#"), special("#[", .LongComment), long("\"")] }
+pub fn powershell() -> Vec<Token> {
+    [
+        line_at("#", .WordStart), block("<#", "#>"),
+        Token { open: Word.of("@\""), close: Word.of("\n\"@"), ..raw("\"") },
+        Token { open: Word.of("@'"), close: Word.of("\n'@"), ..raw("'") },
+        Token { esc: '`', ..long("\"") }, raw("'"),
+    ]
+}
+pub fn graphql() -> Vec<Token> { [line("#"), long("\"\"\""), quoted("\"")] }
+pub fn lisp() -> Vec<Token> { [line(";"), nested("#|", "|#"), skip("\\", 2), long("\"")] }
+pub fn sql() -> Vec<Token> { [line("--"), nested("/*", "*/"), doubled("'"), doubled("\"")] }
+pub fn haskell() -> Vec<Token> { [line("--"), nested("{-", "-}"), quoted("\""), chars()] }
+pub fn lua() -> Vec<Token> {
+    [
+        line("--"), special("--[", .LongComment), special("[", .LongStr), quoted("\""), quoted("'"),
+    ]
+}
+pub fn ada() -> Vec<Token> { [line("--"), Token { esc: 0, ..quoted("\"") }, chars()] }
+pub fn erlang() -> Vec<Token> { [line("%"), skip("$$\\", 3), skip("$$", 2), long("\""), quoted("'")] }
+pub fn tex() -> Vec<Token> { [line("%"), skip("\\", 2)] }
+pub fn matlab() -> Vec<Token> {
+    [Token { place: .LineStart, ..block("%{", "%}") }, line_at("%", .LineStart)]
+}
+pub fn prolog() -> Vec<Token> {
+    [line("%"), block("/*", "*/"), quoted("\""), quoted("'"), skip("0'", 3)]
+}
+pub fn ocaml() -> Vec<Token> { [nested("(*", "*)"), long("\""), chars()] }
+pub fn fsharp() -> Vec<Token> {
+    [line("//"), skip("(*)", 3), nested("(*", "*)"), raw("\"\"\""), long("\""), chars()]
+}
+pub fn pascal() -> Vec<Token> {
+    [line("//"), block("{", "}"), block("(*", "*)"), Token { esc: 0, ..quoted("'") }]
+}
+pub fn fortran() -> Vec<Token> { [line_at("!", .LineStart)] }
+pub fn fortran_fixed() -> Vec<Token> {
+    [
+        line_at("!", .LineStart), line_at("c", .Column0), line_at("C", .Column0),
+        line_at("*", .Column0),
+    ]
+}
+pub fn basic() -> Vec<Token> {
+    [line_at("'", .LineStart), line_at("REM ", .LineStart), line_at("Rem ", .LineStart)]
+}
+pub fn batch() -> Vec<Token> {
+    let t: Vec<Token> = [line_at("::", .LineStart)]
+    for word in ["rem", "REM", "Rem", "@rem", "@REM"] {
+        t.push(line_at("$word ", .LineStart))
+        t.push(line_at("$word\n", .LineStart))
+        t.push(line_at("$word\r", .LineStart))
+    }
+    t
+}
+pub fn vim() -> Vec<Token> { [line_at("\"", .LineStart)] }
+pub fn assembly() -> Vec<Token> {
+    let t: Vec<Token> = [
+        line(";"), line("//"), line_at("#", .LineStart), line_at("@", .LineStart),
+        block("/*", "*/"), quoted("\""),
+    ]
+    // `.S` files go through the C preprocessor, whose lines are not comments.
+    for word in ["#if", "#el", "#endif", "#define", "#undef", "#include", "#error", "#warning", "#pragma"] {
+        t.push(skip(word, word.len()))
+    }
+    t
+}
+pub fn xml() -> Vec<Token> { [block("<!--", "-->")] }
+pub fn html() -> Vec<Token> {
+    [
+        block("<!--", "-->"),
+        embed("<script", "</script", .JavaScript), embed("<SCRIPT", "</SCRIPT", .JavaScript),
+        embed("<style", "</style", .Css), embed("<STYLE", "</STYLE", .Css),
+    ]
+}
+/// Vue and Svelte styles are usually SCSS-like, so `//` counts there.
+pub fn component() -> Vec<Token> {
+    [
+        block("<!--", "-->"), embed("<script", "</script", .TypeScript),
+        embed("<style", "</style", .Scss),
+    ]
+}
+pub fn astro() -> Vec<Token> {
+    let t = component()
+    t.push(block("{/*", "*/}"))
+    t
+}
+pub fn php() -> Vec<Token> {
+    let t = html()
+    for open in ["<?php", "<?="] {
+        t.push(Token { child: .Php, ..special(open, .EmbedLexed) })
+    }
+    t
+}
+pub fn erb() -> Vec<Token> {
+    let t = html()
+    t.push(block("<%#", "%>"))
+    t
+}
+pub fn jinja() -> Vec<Token> {
+    let t = html()
+    t.push(block("{#", "#}"))
+    t
+}
+pub fn handlebars() -> Vec<Token> {
+    let t = html()
+    t.push(block("{{!--", "--}}"))
+    t.push(block("{{!", "}}"))
+    t
+}
+pub fn markdown() -> Vec<Token> {
+    [
+        Token { place: .LineStart, ..block("<!--", "-->") },
+        Token { place: .LineStart, ..raw("```") }, Token { place: .LineStart, ..raw("~~~") },
+    ]
+}
+pub fn mdx() -> Vec<Token> {
+    let t = markdown()
+    t.push(block("{/*", "*/}"))
+    t
+}
+pub fn slash_lines() -> Vec<Token> { [line_at("//", .LineStart)] }

@@ -1,0 +1,79 @@
+namespace bloodline
+
+/// Pieces that open, close, escape or separate something in at least one grammar.
+priv const PIECES: [str; 48] = [
+    "\"", "'", "`", "\\", "\n", "\r\n", " ", "/", "//", "/*", "*/", "#", "##", "{", "}", "(", ")",
+    "$$", "%", "%w[", "]", "[", "[[", "]]", "--", "--[", "=", "=begin\n", "\n=end", "<<", "<<<", "EOF",
+    "-", "~", "r", "R", "@", "x", "é", "<!--", "-->", "<script>", "</script>", "<?php", "?>",
+    "\"\"\"", "''", ":",
+]
+
+priv fn next_random(mut state: u64) -> u64 {
+    state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    state >> 33
+}
+
+test "no input traps, and every line is counted once" (seed: u64) {
+    let r = Registry.new()
+    let state = seed.wrapping_add(1)
+    let blocks: Vec<Block> = []
+    for lang in 0..r.names.len() {
+        for _ in 0..40 {
+            let data = std.bytes.Bytes.new()
+            for _ in 0..next_random(mut state) % 90 { data.push_str(PIECES[next_random(mut state) % 48]) }
+            let n = data.len()
+            let lines: u64 = if n > 0 && data.byte(n - 1) != '\n' { 1 } else { 0 }
+            for b in data.view_of() { if b == '\n' { lines += 1 } }
+            data.resize(n + PAD, 0)
+            assert count_lines(data, n, r.grammars, lang, mut blocks).lines() == lines
+        }
+    }
+}
+
+priv fn scanned(move options: ScanOptions) -> str
+    needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.tasks.Tasks, walk.DarwinBulkSys }
+{
+    let (reg, found) = scan(Registry.new(), move options)
+    let out = ""
+    for r in language_rows(reg.names, found.tallies, .Name) {
+        let c = r.tally.counts
+        out.push("${r.name} ${r.tally.files} ${c.code}/${c.comment}/${c.blank}; ")
+    }
+    if !found.errors.is_empty() { out.push("errors ${found.errors.len()}") }
+    out
+}
+
+priv fn at(path: str) -> Vec<std.path.OsPath> { [std.path.OsPath.from_str(path)] }
+
+test "a tree with ignore rules, hidden files, binaries and encodings" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodline")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        for dir in [".git", "src/deep", "target", "src/gen", ".hidden", "many"] {
+            std.sys.Fs.make_dir_all("$root/$dir")?
+        }
+        for (path, text) in [
+            (".gitignore", "target/\n*.log.py\n"), ("src/.gitignore", "gen\n!keep.log.py\n"),
+            ("a.rs", "// c\nfn f() {}\n"), ("src/b.rs", "x\n\n"), ("src/deep/c.py", "# c\nx\n"),
+            ("target/no.rs", "x\n"), ("src/gen/no.rs", "x\n"), ("skip.log.py", "x\n"),
+            ("src/keep.log.py", "x\n"), (".hidden/h.rs", "x\n"), ("run", "#!/bin/sh\n# c\nls\n"),
+            ("LICENSE", "text\n"), ("photo.png", "x\n"),
+        ] {
+            std.sys.write_text("$root/$path", text)?
+        }
+        std.sys.Fs.write("$root/bin.c", b"int\0\x01\n")?
+        std.sys.Fs.write("$root/bom.c", b"\xef\xbb\xbf// c\n")?
+        std.sys.Fs.write("$root/wide.c", b"\xff\xfe/\0/\0c\0\n\0x\0\n\0")?
+        for i in 0..200 { std.sys.write_text("$root/many/f$i.go", "// c\nx\n")? }
+        let rest = "Go 200 200/200/0; Python 2 2/1/0; "
+        assert scanned(ScanOptions { roots: at(root) }) == "C 2 1/2/0; ${rest}Rust 2 2/1/1; Shell 1 2/1/0; "
+        assert scanned(ScanOptions { roots: at(root), threads: 1 }) == "C 2 1/2/0; ${rest}Rust 2 2/1/1; Shell 1 2/1/0; "
+        assert scanned(ScanOptions { roots: at(root), hidden: true }) == "C 2 1/2/0; ${rest}Rust 3 3/1/1; Shell 1 2/1/0; "
+        assert scanned(ScanOptions { roots: at(root), no_ignore: true }) == "C 2 1/2/0; Go 200 200/200/0; Python 3 3/1/0; Rust 4 4/1/1; Shell 1 2/1/0; "
+        assert scanned(ScanOptions { roots: at(root), excludes: [walk.Glob.parse("many"), walk.Glob.parse("*.c")] }) == "Python 2 2/1/0; Rust 2 2/1/1; Shell 1 2/1/0; "
+        assert scanned(ScanOptions { roots: at("$root/target/no.rs") }) == "Rust 1 1/0/0; "
+        assert scanned(ScanOptions { roots: at("$root/missing") }) == "errors 1"
+        assert scanned(ScanOptions { roots: at("$root/") }) == "C 2 1/2/0; ${rest}Rust 2 2/1/1; Shell 1 2/1/0; "
+    }
+}

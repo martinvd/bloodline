@@ -1,0 +1,69 @@
+/// Counts the lines of one text.
+namespace bloodline
+
+/// Every line of a text is exactly one of blank, comment or code:
+/// - blank: only whitespace, also inside a comment or a string;
+/// - code: at least one non-whitespace byte outside comments;
+/// - comment: everything else.
+@derive(Copy, Eq, Show)
+pub struct Counts { pub code: u64 = 0, pub comment: u64 = 0, pub blank: u64 = 0 }
+
+pub fn Counts.lines(c: Counts) -> u64 { c.code + c.comment + c.blank }
+
+pub fn Counts.add(mut c: Counts, more: Counts) {
+    c.code += more.code
+    c.comment += more.comment
+    c.blank += more.blank
+}
+
+/// Counts `data[0..n]` with grammar `lang`. `data` carries [[PAD]] zero bytes past `n`, and
+/// `blocks` is scratch space the caller keeps between files.
+pub fn count_lines(data: [u8], n: u64, grammars: [Grammar], lang: u64, mut blocks: Vec<Block>) -> Counts
+    requires n + PAD <= data.len()
+{
+    if n == 0 { return Counts {} }
+    let g = grammars[lang]
+    let filled = build_masks(data, n, g.class, mut blocks)
+    let used = (n + 63) / 64
+    let total = count_newlines(blocks, used) + (if data[n - 1] == '\n' { 0 } else { 1 })
+    let code = filled
+    if g.tokens.len() > 0 && next_cand(blocks, 0, n) < n {
+        // A `#!` line picks the interpreter: it is code, whatever `#` means in the language.
+        let shebang = data[0] == '#' && data[1] == '!'
+        let from = if shebang { next_newline(blocks, 0, n) } else { 0 }
+        let _ = lex(Source { data, grammars }, mut blocks.view_of_mut(), lang, from, n, 0)
+        code = count_code_lines(blocks, used)
+    }
+    Counts { code, comment: filled - code, blank: total - filled }
+}
+
+/// Text with a zero byte this early is binary, the rule Git uses.
+priv const BINARY_PROBE: u64 = 8000
+
+/// Counts a file as read from disk: decodes UTF-16, drops a byte order mark, and answers `.None`
+/// for binary data. Pads `data`, so it holds more than the file afterwards.
+pub fn count_source(mut data: std.bytes.Bytes, grammars: [Grammar], lang: u64, mut blocks: Vec<Block>) -> Option<Counts> {
+    if narrow_utf16(data) is .Some(text) { data = text }
+    let from: u64 = if std.bytes.starts_with(data, b"\xef\xbb\xbf") { 3 } else { 0 }
+    let end = data.len()
+    let head = std.num.min(end, BINARY_PROBE)
+    if std.bytes.find_byte(data, 0, head, 0) < head { return .None }
+    data.resize(end + PAD, 0)
+    .Some(count_lines(data.view_range(from, end + PAD), end - from, grammars, lang, mut blocks))
+}
+
+/// UTF-16 text with a byte order mark as one byte per code unit. Counting only needs ASCII, so
+/// every other unit becomes the same non-blank byte.
+priv fn narrow_utf16(data: [u8]) -> Option<std.bytes.Bytes> {
+    if data.len() < 2 { return .None }
+    let little = data[0] == 0xff && data[1] == 0xfe
+    if !little && !(data[0] == 0xfe && data[1] == 0xff) { return .None }
+    let out = std.bytes.Bytes.with_capacity(data.len() / 2 + PAD)
+    let at: u64 = 2
+    while at + 1 < data.len() {
+        let unit = if little { std.bytes.load_u16_le(data, at) } else { std.bytes.load_u16_be(data, at) }
+        out.push_byte(if unit < 128 { unit.to_u8() } else { 0x80 })
+        at += 2
+    }
+    .Some(out)
+}

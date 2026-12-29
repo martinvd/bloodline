@@ -1,0 +1,141 @@
+/// Turns a scan into a table or JSON.
+namespace bloodline
+
+@derive(cli.Value, Copy, Eq, Show)
+pub enum Sort { Code, Files, Lines, Comments, Blanks, Name }
+
+/// One printed row: a language or a file.
+pub struct Row { pub name: str, pub tally: Tally }
+
+/// The languages that have files, sorted.
+pub fn language_rows(names: [str], tallies: [Tally], sort: Sort) -> Vec<Row> {
+    let rows = [Row { name: names[i].clone(), tally: tallies[i] } for i in 0..names.len() if tallies[i].files > 0]
+    sort_rows(mut rows, sort)
+    rows
+}
+
+pub fn file_rows(files: [FileRow], sort: Sort) -> Vec<Row> {
+    let rows = [Row { name: f.path.clone(), tally: Tally { files: 1, bytes: 0, counts: f.counts } } for f in files]
+    sort_rows(mut rows, sort)
+    rows
+}
+
+/// Largest first, and by name where that ties, so the output never depends on thread timing.
+priv fn sort_rows(mut rows: Vec<Row>, sort: Sort) {
+    rows.sort_by { (a: Row, b: Row) -> Ordering =>
+        let by_size = sort_key(b.tally, sort).cmp(sort_key(a.tally, sort))
+        if by_size is .Equal { a.name.cmp(b.name) } else { by_size }
+    }
+}
+
+priv fn sort_key(t: Tally, sort: Sort) -> u64 {
+    match sort {
+        .Code => t.counts.code,
+        .Files => t.files,
+        .Lines => t.counts.lines(),
+        .Comments => t.counts.comment,
+        .Blanks => t.counts.blank,
+        .Name => 0,
+    }
+}
+
+pub fn total_of(rows: [Row]) -> Tally {
+    let total = Tally {}
+    for r in rows { total.add(r.tally) }
+    total
+}
+
+/// The width of a number column.
+priv const NUMBER: u64 = 12
+
+/// A table of `rows` with a total. `files` adds the column that counts files.
+pub fn table(heading: str, rows: [Row], files: bool) -> std.bytes.Bytes {
+    let total = Row { name: "Total", tally: total_of(rows) }
+    let width = std.num.max(heading.len(), 24)
+    for r in rows { width = std.num.max(width, columns_of(r.name)) }
+    let ruler = std.bytes.Bytes.new()
+    let numbers: u64 = if files { 5 } else { 4 }
+    for _ in 0..width + numbers * NUMBER { ruler.push_str("─") }
+    ruler.push_byte('\n')
+    let out = std.bytes.Bytes.new()
+    push_name(mut out, heading, width)
+    if files { push_right(mut out, "Files") }
+    for title in ["Lines", "Code", "Comments", "Blanks"] { push_right(mut out, title) }
+    out.push_byte('\n')
+    out.push_bytes(ruler)
+    for r in rows { push_row(mut out, r, width, files) }
+    if !rows.is_empty() { out.push_bytes(ruler) }
+    push_row(mut out, total, width, files)
+    out
+}
+
+priv fn push_row(mut out: std.bytes.Bytes, r: Row, width: u64, files: bool) {
+    push_name(mut out, r.name, width)
+    let c = r.tally.counts
+    if files { push_right(mut out, "${r.tally.files}") }
+    for n in [c.lines(), c.code, c.comment, c.blank] { push_right(mut out, "$n") }
+    out.push_byte('\n')
+}
+
+/// Characters, not bytes, so names outside ASCII stay aligned.
+priv fn columns_of(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { if (s.byte(i) & 0xc0) != 0x80 { n += 1 } }
+    n
+}
+
+priv fn push_spaces(mut out: std.bytes.Bytes, n: u64) { for _ in 0..n { out.push_byte(' ') } }
+
+priv fn push_name(mut out: std.bytes.Bytes, name: str, width: u64) {
+    out.push_str(name)
+    push_spaces(mut out, width - columns_of(name))
+}
+
+priv fn push_right(mut out: std.bytes.Bytes, text: str) {
+    // A number wider than its column still keeps a space before it.
+    push_spaces(mut out, if text.len() < NUMBER { NUMBER - text.len() } else { 1 })
+    out.push_str(text)
+}
+
+@derive(std.Json)
+pub struct JsonRow {
+    pub name: str, pub files: u64, pub lines: u64, pub code: u64, pub comments: u64,
+    pub blanks: u64, pub bytes: u64,
+}
+
+@derive(std.Json)
+pub struct JsonFile {
+    pub path: str, pub language: str, pub lines: u64, pub code: u64, pub comments: u64,
+    pub blanks: u64,
+}
+
+@derive(std.Json)
+pub struct JsonReport {
+    pub languages: Vec<JsonRow>,
+    pub total: JsonRow,
+    @std.Json(omit_empty)
+    pub files: Vec<JsonFile>,
+}
+
+priv fn json_row(r: Row) -> JsonRow {
+    let c = r.tally.counts
+    JsonRow {
+        name: r.name.clone(), files: r.tally.files, lines: c.lines(), code: c.code,
+        comments: c.comment, blanks: c.blank, bytes: r.tally.bytes,
+    }
+}
+
+pub fn json(names: [str], languages: [Row], files: [FileRow]) -> str {
+    let listed = [
+        JsonFile {
+            path: f.path.clone(), language: names[f.lang].clone(), lines: f.counts.lines(),
+            code: f.counts.code, comments: f.counts.comment, blanks: f.counts.blank,
+        } for f in files
+    ]
+    listed.sort_by { (a: JsonFile, b: JsonFile) -> Ordering => a.path.cmp(b.path) }
+    std.json.encode(JsonReport {
+        languages: [json_row(r) for r in languages],
+        total: json_row(Row { name: "Total", tally: total_of(languages) }),
+        files: listed,
+    })
+}
