@@ -39,6 +39,7 @@ pub fn all_languages() -> Vec<Language> {
         lang("Cython", python, "pyx pxd pxi"),
         lang("D", d_lang, "d di"),
         lang("Dart", dart, "dart"),
+        lang("Device Tree", c_like, "dts dtsi dtso"),
         Language { files: "dockerfile containerfile", ..lang("Dockerfile", hash_line, "dockerfile containerfile") },
         lang("EJS", erb, "ejs"),
         Language { shebangs: "elixir", ..lang("Elixir", elixir, "ex exs") },

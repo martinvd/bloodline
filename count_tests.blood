@@ -59,6 +59,7 @@ test "comments in the C family" {
     expect("Java", "String s = \"\"\"\n// no\n\"\"\";\n// c\n", 3, 1, 0)
     expect("Go", "s := `\n// no\n/* no\n`\n// c\n", 4, 1, 0)
     expect("Verilog", "x = 8'hff; // c\n// d\n", 1, 1, 0)
+    expect("Device Tree", "#include <a.h>\n/* b\n c */\n&uart0 {\n\n\t#size-cells = <0>; // d\n\tlabel = \"/* no\";\n};\n// e\n", 5, 3, 1)
 }
 
 test "nested comments" {
@@ -159,7 +160,7 @@ test "languages from names" {
         ("a.rs", "Rust"), ("A.RS", "Rust"), ("Makefile", "Makefile"), ("x.tar.py", "Python"),
         ("CMakeLists.txt", "CMake"), ("notes.txt", "Text"), ("a.C", "C++"), ("a.c", "C"),
         ("BUILD", "Bazel"), ("go.mod", "Go Module"), ("types.d.ts", "TypeScript"),
-        ("Dockerfile", "Dockerfile"),
+        ("Dockerfile", "Dockerfile"), ("imx6q.dtsi", "Device Tree"), ("hat.dtso", "Device Tree"),
     ] {
         let got = match r.match_name(name, mut scratch) { .Known(lang) => r.names[lang].clone(), _ => "" }
         assert got == want
