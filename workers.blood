@@ -1,0 +1,35 @@
+namespace bloodline
+
+pub shareable extern service MacCpu {
+    @target(os: "macos")
+    priv fn read_sysctl(name: std.ffi.CStr, mut value: i32, mut size: u64, new_value: u64, new_size: u64) -> i32 = "sysctlbyname"
+    @target(os: "macos")
+    priv fn clock_ns(clock: u32) -> u64 = "clock_gettime_nsec_np"
+}
+
+priv const THREAD_CPU_CLOCK: u32 = 16
+priv const CHECK_EVERY_NS: u64 = 200_000
+priv const WAITING_BELOW_PERCENT: u64 = 60
+priv const BUSY_FROM_PERCENT: u64 = 80
+
+@derive(Copy, Eq, Show)
+pub enum CpuUse { Waiting, Busy, Unknown }
+
+pub fn fast_cores(all_cores: u64) -> u64 needs { MacCpu } {
+    if std.os.target() != .MacOs { return all_cores }
+    let count: i32 = 0
+    let size: u64 = 4
+    let status = MacCpu.read_sysctl(c"hw.perflevel0.logicalcpu", mut count, mut size, 0, 0)
+    if status != 0 || count <= 0 { return all_cores }
+    std.num.min(count.to_u64(), all_cores)
+}
+
+priv fn thread_cpu_ns() -> u64 needs { MacCpu } {
+    if std.os.target() == .MacOs { MacCpu.clock_ns(THREAD_CPU_CLOCK) } else { 0 }
+}
+
+pub fn cpu_use_of(cpu_ns: u64, wall_ns: u64) -> CpuUse {
+    if cpu_ns * 100 < wall_ns * WAITING_BELOW_PERCENT { return .Waiting }
+    if cpu_ns * 100 >= wall_ns * BUSY_FROM_PERCENT { return .Busy }
+    .Unknown
+}

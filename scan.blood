@@ -48,7 +48,8 @@ priv struct Plan {
     priv registry: Registry,
     priv options: ScanOptions,
     priv ignores: Vec<walk.RootIgnore>,
-    priv workers: u64,
+    priv first_workers: u64,
+    priv max_workers: u64,
 }
 
 priv linear struct Crew {
@@ -56,6 +57,8 @@ priv linear struct Crew {
     priv bank: std.sync.Mutex<walk.DigBank>,
     priv open_jobs: std.sync.Atomic<u64>,
     priv idle: std.sync.Atomic<u64>,
+    priv help_calls: std.sync.Channel<bool>,
+    priv awake: std.sync.Atomic<u64>,
 }
 
 priv struct Worker {
@@ -71,10 +74,19 @@ priv struct Worker {
     priv glob_scratch: walk.EntryScratch,
     priv rules: walk.DirIgnore,
     priv rules_id: u64,
+    priv checked_at: u64,
+    priv checked_cpu: u64,
 }
 
 priv fn ScanResult.new(langs: u64) -> ScanResult {
     ScanResult { tallies: Vec.filled(langs, Tally {}), rows: [], errors: [] }
+}
+
+priv fn ScanResult.add(mut all: ScanResult, move part: ScanResult) {
+    let ScanResult { tallies, rows, errors } = move part
+    for i in 0..tallies.len() { all.tallies[i].add(tallies[i]) }
+    all.rows.append_move(move rows)
+    all.errors.append_move(move errors)
 }
 
 priv fn Worker.new(langs: u64) -> Worker {
@@ -82,12 +94,12 @@ priv fn Worker.new(langs: u64) -> Worker {
         result: ScanResult.new(langs), stack: [], data: std.bytes.Bytes.with_capacity(READ_ROOM + ZERO_PADDING),
         blocks: [], dirents: std.bytes.Bytes.new(), names: std.bytes.Bytes.new(), entries: [],
         files: [], folded: std.bytes.Bytes.new(), glob_scratch: walk.EntryScratch.new(),
-        rules: walk.DirIgnore.root(false), rules_id: 0,
+        rules: walk.DirIgnore.root(false), rules_id: 0, checked_at: 0, checked_cpu: 0,
     }
 }
 
 pub fn scan(move registry: Registry, move options: ScanOptions) -> (Registry, ScanResult)
-    needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.tasks.Tasks, walk.DarwinBulkSys }
+    needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.tasks.Tasks, walk.DarwinBulkSys, MacCpu }
 {
     let langs = registry.names.len()
     let merged = ScanResult.new(langs)
@@ -100,24 +112,25 @@ pub fn scan(move registry: Registry, move options: ScanOptions) -> (Registry, Sc
         ignores.push(ignore)
         if move seed is .Some(job) { seeds.push(job) }
     }
-    let workers = if options.threads == 0 { std.os.cpu_count() } else { options.threads }
-    let plan = Plan { registry, options, ignores, workers }
+    let max_workers = if options.threads == 0 { std.os.cpu_count() } else { options.threads }
+    let first_workers = if options.threads == 0 { fast_cores(max_workers) } else { max_workers }
+    let plan = Plan { registry, options, ignores, first_workers, max_workers }
     let crew = Crew {
         queue: std.sync.Channel.unbounded<Job>(), bank: std.sync.Mutex.new(walk.DigBank.new()),
         open_jobs: std.sync.Atomic.new<u64>(seeds.len()), idle: std.sync.Atomic.new<u64>(0),
+        help_calls: std.sync.Channel.unbounded<bool>(), awake: std.sync.Atomic.new<u64>(first_workers),
     }
-    if seeds.is_empty() { crew.queue.close() }
+    if seeds.is_empty() { crew.finish() }
     for job in move seeds { let _ = crew.queue.send(move job) }
-    let parts = std.tasks.run_workers(workers) { _i => run_worker(plan, crew) }
-    let Crew { queue, bank, .. } = move crew
-    std.sync.Channel.release(move queue)
-    let _ = std.sync.Mutex.into_inner(move bank)
-    for part in move parts {
-        let ScanResult { tallies, rows, errors } = move part
-        for i in 0..langs { merged.tallies[i].add(tallies[i]) }
-        merged.rows.append_move(move rows)
-        merged.errors.append_move(move errors)
+    let with_spares = if max_workers > first_workers { first_workers + 1 } else { first_workers }
+    let parts = std.tasks.run_workers(with_spares) { i =>
+        if i < first_workers { run_worker(plan, crew, false) } else { run_spares(plan, crew) }
     }
+    let Crew { queue, bank, help_calls, .. } = move crew
+    std.sync.Channel.release(move queue)
+    std.sync.Channel.release(move help_calls)
+    let _ = std.sync.Mutex.into_inner(move bank)
+    for part in move parts { merged.add(move part) }
     let Plan { registry: reg, .. } = move plan
     (reg, merged)
 }
@@ -166,7 +179,49 @@ priv fn list_config(hide_dots: bool) -> walk.RawListConfig {
     walk.RawListConfig { sort_entries: false, files_and_dirs_only: true, drop_hidden: hide_dots, nul_terminate: true }
 }
 
-priv fn run_worker(plan: Plan, crew: Crew) -> ScanResult needs { std.os.Libc, walk.DarwinBulkSys } {
+priv fn Crew.finish(crew: Crew) {
+    crew.queue.close()
+    crew.help_calls.close()
+}
+
+priv fn Crew.is_help_needed(crew: Crew) -> bool {
+    try { crew.help_calls.recv()? } catch { std.sync.ChannelClosed {} => false }
+}
+
+priv fn run_spares(plan: Plan, crew: Crew) -> ScanResult needs { std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys, MacCpu } {
+    let langs = plan.registry.names.len()
+    let all = ScanResult.new(langs)
+    if !crew.is_help_needed() { return all }
+    let parts = std.tasks.run_workers(plan.max_workers - plan.first_workers) { i =>
+        if i == 0 || crew.is_help_needed() { run_worker(plan, crew, true) } else { ScanResult.new(langs) }
+    }
+    for part in move parts { all.add(move part) }
+    all
+}
+
+priv fn cpu_use(mut w: Worker) -> CpuUse needs { MacCpu } {
+    let now = std.perf.now_ns()
+    if now - w.checked_at < CHECK_EVERY_NS { return .Unknown }
+    let cpu = thread_cpu_ns()
+    let use = if w.checked_at == 0 { CpuUse.Unknown } else { cpu_use_of(cpu - w.checked_cpu, now - w.checked_at) }
+    w.checked_at = now
+    w.checked_cpu = cpu
+    use
+}
+
+priv fn call_all_spares(plan: Plan, crew: Crew) {
+    while crew.awake.fetch_add(1, .AcqRel) < plan.max_workers { let _ = crew.help_calls.send(true) }
+    let _ = crew.awake.fetch_sub(1, .AcqRel)
+}
+
+priv fn rest_until_needed(crew: Crew, mut w: Worker) -> bool {
+    for job in move std.mem.take(mut w.stack) { let _ = crew.queue.send(move job) }
+    let _ = crew.awake.fetch_sub(1, .AcqRel)
+    w.checked_at = 0
+    crew.is_help_needed()
+}
+
+priv fn run_worker(plan: Plan, crew: Crew, is_spare: bool) -> ScanResult needs { std.os.Libc, walk.DarwinBulkSys, MacCpu } {
     let w = Worker.new(plan.registry.names.len())
     while next_job(plan, crew, mut w) is .Some(job) {
         match move job {
@@ -176,7 +231,14 @@ priv fn run_worker(plan: Plan, crew: Crew) -> ScanResult needs { std.os.Libc, wa
             },
             .Files { path, names, items } => count_batch(plan, mut w, path, names, items),
         }
-        if crew.open_jobs.fetch_sub(1, .AcqRel) == 1 { crew.queue.close() }
+        if crew.open_jobs.fetch_sub(1, .AcqRel) == 1 { crew.finish() }
+        let all_awake = crew.awake.load(.Relaxed) >= plan.max_workers
+        if all_awake && !is_spare { continue }
+        match cpu_use(mut w) {
+            .Waiting => if !all_awake { call_all_spares(plan, crew) },
+            .Busy => if is_spare && !rest_until_needed(crew, mut w) { break },
+            .Unknown => {},
+        }
     }
     let Worker { result, .. } = move w
     result
@@ -187,9 +249,10 @@ priv fn next_job(plan: Plan, crew: Crew, mut w: Worker) -> Option<Job> {
     share_work(crew, mut w, half_keeping_one)
     let own: Option<Job> = try { .Some(w.stack.pop()?) } catch { NotFound {} => .None }
     if own is .Some(_) { return own }
-    if plan.workers > 1 { let _ = crew.idle.fetch_add(1, .AcqRel) }
+    if plan.max_workers > 1 { let _ = crew.idle.fetch_add(1, .AcqRel) }
     let got: Option<Job> = try { .Some(crew.queue.recv()?) } catch { std.sync.ChannelClosed {} => .None }
-    if plan.workers > 1 { let _ = crew.idle.fetch_sub(1, .AcqRel) }
+    if plan.max_workers > 1 { let _ = crew.idle.fetch_sub(1, .AcqRel) }
+    w.checked_at = 0
     got
 }
 

@@ -30,7 +30,7 @@ test "no input traps, and every line is counted once" (seed: u64) {
 }
 
 priv fn scanned(move options: ScanOptions) -> str
-    needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.tasks.Tasks, walk.DarwinBulkSys }
+    needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.tasks.Tasks, walk.DarwinBulkSys, MacCpu }
 {
     let (reg, found) = scan(Registry.new(), move options)
     let out = ""
@@ -45,7 +45,7 @@ priv fn scanned(move options: ScanOptions) -> str
 priv fn at(path: str) -> Vec<std.path.OsPath> { [std.path.OsPath.from_str(path)] }
 
 test "a tree with ignore rules, hidden files, binaries and encodings" {
-    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, MacCpu, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bloodline")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path()

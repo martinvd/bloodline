@@ -27,5 +27,6 @@ Vue, HTML and similar files count as one language, but their scripts and styles 
 2. `lexer.blood` jumps between those candidates and clears comments from the code bitmap.
 3. Lines are counted from the bitmaps with one addition per 64 bytes.
 4. `scan.blood` walks directories and counts files on all cores, sharing work when one runs dry.
+5. On Apple Silicon only the fast cores start. The others join while workers wait for the disk.
 
 To add a language, describe its tokens in `grammar.blood` and add a row to `languages.blood`.

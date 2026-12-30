@@ -20,14 +20,14 @@ pub struct Args {
     no_ignore: bool,
     @cli.Command(short: "j", help: "Print JSON")
     json: bool,
-    @cli.Command(help: "Worker threads (0: one per CPU)", default: "0")
+    @cli.Command(help: "Worker threads (0: automatic, at most one per CPU)", default: "0")
     threads: u64,
     @cli.Command(help: "List the supported languages and exit")
     languages: bool,
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, MacCpu, std.tasks.PoolTasks } {
         try {
             run(cli.parse_versioned_bytes<Args>("bloodline", VERSION, std.os.args_bytes())?)?
         } catch {
@@ -42,7 +42,7 @@ pub fn main() -> u8 {
 }
 
 priv fn run(args: Args) -> u8
-    needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, walk.DarwinBulkSys }
+    needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, walk.DarwinBulkSys, MacCpu }
     fails { std.sys.IoError }
 {
     let registry = Registry.new()

@@ -1,0 +1,16 @@
+namespace bloodline
+
+test "the first workers fit the machine" {
+    provide { MacCpu } {
+        for all_cores in [1u64, 2, 64] {
+            let first = fast_cores(all_cores)
+            assert first >= 1 && first <= all_cores
+        }
+    }
+}
+
+test "workers that wait call for help, and busy ones do not" {
+    assert cpu_use_of(300, 1000) == .Waiting
+    assert cpu_use_of(700, 1000) == .Unknown
+    assert cpu_use_of(900, 1000) == .Busy
+}
