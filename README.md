@@ -12,6 +12,14 @@ blood build
 
 It follows `.gitignore`, `.ignore` and `.rgignore`, skips hidden and binary files, and does not follow symlinks.
 
+## Benchmark
+
+```sh
+./benchmark.py
+```
+
+Times bloodline against every one of codestats, mezura, scc and tokei that is installed, on the same source files from ripgrep, React and Kubernetes. Needs about 750 MB of disk space.
+
 ## What a line is
 
 - **Blank**: only whitespace, also inside a comment or a string.
