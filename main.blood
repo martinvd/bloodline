@@ -1,6 +1,6 @@
 namespace bloodline
 
-pub const VERSION: str = "0.1.1"
+pub const VERSION: str = "0.1.2"
 
 /// Count lines of code, comments and blanks per language.
 @derive(cli.Command)
