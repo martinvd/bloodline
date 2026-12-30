@@ -26,7 +26,12 @@ pub struct ScanResult {
     pub errors: Vec<str>,
 }
 
-priv const BATCH: u64 = 48
+priv const FILES_PER_JOB: u64 = 24
+priv const FIRST_WORKERS: u64 = 4
+priv const JOBS_PER_WORKER: u64 = 8
+priv const NOT_OPEN: i32 = -1
+priv const FILES_AHEAD: u64 = 12
+priv const CPU_CHECK_NS: u64 = 100_000
 priv const READ_ROOM: u64 = 262_144
 
 @derive(Copy)
@@ -49,7 +54,9 @@ priv struct Plan {
     priv options: ScanOptions,
     priv ignores: Vec<walk.RootIgnore>,
     priv first_workers: u64,
+    priv normal_workers: u64,
     priv max_workers: u64,
+    priv files_ahead: u64,
 }
 
 priv linear struct Crew {
@@ -76,10 +83,23 @@ priv struct Worker {
     priv rules_id: u64,
     priv checked_at: u64,
     priv checked_cpu: u64,
+    priv is_busy: bool,
+    priv reads_ahead: bool,
+    priv opened: Vec<i32>,
 }
 
 priv fn ScanResult.new(langs: u64) -> ScanResult {
     ScanResult { tallies: Vec.filled(langs, Tally {}), rows: [], errors: [] }
+}
+
+priv fn files_ahead_for(workers: u64) -> u64 needs { std.os.Libc } {
+    if !can_read_ahead() { return 1 }
+    let limit = std.os.nofile_soft_limit()
+    let kept_free: u64 = 32
+    let folder_and_spare: u64 = 2
+    let per_worker = if limit > kept_free { (limit - kept_free) / workers } else { 0 }
+    if per_worker <= folder_and_spare { return 1 }
+    std.num.min(per_worker - folder_and_spare, FILES_AHEAD)
 }
 
 priv fn ScanResult.add(mut all: ScanResult, move part: ScanResult) {
@@ -89,17 +109,22 @@ priv fn ScanResult.add(mut all: ScanResult, move part: ScanResult) {
     all.errors.append_move(move errors)
 }
 
+priv fn ScanResult.add_all(mut all: ScanResult, move parts: Vec<ScanResult>) {
+    for part in move parts { all.add(move part) }
+}
+
 priv fn Worker.new(langs: u64) -> Worker {
     Worker {
         result: ScanResult.new(langs), stack: [], data: std.bytes.Bytes.with_capacity(READ_ROOM + ZERO_PADDING),
         blocks: [], dirents: std.bytes.Bytes.new(), names: std.bytes.Bytes.new(), entries: [],
         files: [], folded: std.bytes.Bytes.new(), glob_scratch: walk.EntryScratch.new(),
-        rules: walk.DirIgnore.root(false), rules_id: 0, checked_at: 0, checked_cpu: 0,
+        rules: walk.DirIgnore.root(false), rules_id: 0,
+        checked_at: 0, checked_cpu: 0, is_busy: false, reads_ahead: true, opened: [],
     }
 }
 
 pub fn scan(move registry: Registry, move options: ScanOptions) -> (Registry, ScanResult)
-    needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.tasks.Tasks, walk.DarwinBulkSys, MacCpu }
+    needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.tasks.Tasks, walk.DarwinBulkSys, SystemCalls }
 {
     let langs = registry.names.len()
     let merged = ScanResult.new(langs)
@@ -112,9 +137,13 @@ pub fn scan(move registry: Registry, move options: ScanOptions) -> (Registry, Sc
         ignores.push(ignore)
         if move seed is .Some(job) { seeds.push(job) }
     }
-    let max_workers = if options.threads == 0 { std.os.cpu_count() } else { options.threads }
-    let first_workers = if options.threads == 0 { fast_cores(max_workers) } else { max_workers }
-    let plan = Plan { registry, options, ignores, first_workers, max_workers }
+    let is_automatic = options.threads == 0
+    let cores = std.os.cpu_count()
+    let normal_workers = if is_automatic { fast_cores(cores) } else { options.threads }
+    let first_workers = if is_automatic { std.num.min(FIRST_WORKERS, normal_workers) } else { normal_workers }
+    let max_workers = if is_automatic { cores } else { normal_workers }
+    let files_ahead = files_ahead_for(max_workers)
+    let plan = Plan { registry, options, ignores, first_workers, normal_workers, max_workers, files_ahead }
     let crew = Crew {
         queue: std.sync.Channel.unbounded<Job>(), bank: std.sync.Mutex.new(walk.DigBank.new()),
         open_jobs: std.sync.Atomic.new<u64>(seeds.len()), idle: std.sync.Atomic.new<u64>(0),
@@ -122,15 +151,15 @@ pub fn scan(move registry: Registry, move options: ScanOptions) -> (Registry, Sc
     }
     if seeds.is_empty() { crew.finish() }
     for job in move seeds { let _ = crew.queue.send(move job) }
-    let with_spares = if max_workers > first_workers { first_workers + 1 } else { first_workers }
-    let parts = std.tasks.run_workers(with_spares) { i =>
+    let spare_leader: u64 = if max_workers > first_workers { 1 } else { 0 }
+    let parts = std.tasks.run_workers(first_workers + spare_leader) { i =>
         if i < first_workers { run_worker(plan, crew, false) } else { run_spares(plan, crew) }
     }
     let Crew { queue, bank, help_calls, .. } = move crew
     std.sync.Channel.release(move queue)
     std.sync.Channel.release(move help_calls)
     let _ = std.sync.Mutex.into_inner(move bank)
-    for part in move parts { merged.add(move part) }
+    merged.add_all(move parts)
     let Plan { registry: reg, .. } = move plan
     (reg, merged)
 }
@@ -188,40 +217,72 @@ priv fn Crew.is_help_needed(crew: Crew) -> bool {
     try { crew.help_calls.recv()? } catch { std.sync.ChannelClosed {} => false }
 }
 
-priv fn run_spares(plan: Plan, crew: Crew) -> ScanResult needs { std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys, MacCpu } {
-    let langs = plan.registry.names.len()
-    let all = ScanResult.new(langs)
+priv fn run_spares(plan: Plan, crew: Crew) -> ScanResult needs { std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys, SystemCalls } {
+    let spares = plan.normal_workers - plan.first_workers
+    if spares == 0 { return run_extras(plan, crew) }
+    let all = ScanResult.new(plan.registry.names.len())
     if !crew.is_help_needed() { return all }
-    let parts = std.tasks.run_workers(plan.max_workers - plan.first_workers) { i =>
-        if i == 0 || crew.is_help_needed() { run_worker(plan, crew, true) } else { ScanResult.new(langs) }
-    }
-    for part in move parts { all.add(move part) }
+    let extra_leader: u64 = if plan.max_workers > plan.normal_workers { 1 } else { 0 }
+    all.add_all(std.tasks.run_workers(spares + extra_leader) { i =>
+        if i < spares { work_when_called(plan, crew, i == 0) } else { run_extras(plan, crew) }
+    })
     all
 }
 
-priv fn cpu_use(mut w: Worker) -> CpuUse needs { MacCpu } {
-    let now = std.perf.now_ns()
-    if now - w.checked_at < CHECK_EVERY_NS { return .Unknown }
-    let cpu = thread_cpu_ns()
-    let use = if w.checked_at == 0 { CpuUse.Unknown } else { cpu_use_of(cpu - w.checked_cpu, now - w.checked_at) }
-    w.checked_at = now
-    w.checked_cpu = cpu
-    use
+priv fn run_extras(plan: Plan, crew: Crew) -> ScanResult needs { std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys, SystemCalls } {
+    let all = ScanResult.new(plan.registry.names.len())
+    if !crew.is_help_needed() { return all }
+    all.add_all(std.tasks.run_workers(plan.max_workers - plan.normal_workers) { i => work_when_called(plan, crew, i == 0) })
+    all
 }
 
-priv fn call_all_spares(plan: Plan, crew: Crew) {
-    while crew.awake.fetch_add(1, .AcqRel) < plan.max_workers { let _ = crew.help_calls.send(true) }
-    let _ = crew.awake.fetch_sub(1, .AcqRel)
+priv fn work_when_called(plan: Plan, crew: Crew, is_called: bool) -> ScanResult needs { std.os.Libc, walk.DarwinBulkSys, SystemCalls } {
+    if is_called || crew.is_help_needed() { run_worker(plan, crew, true) } else { ScanResult.new(plan.registry.names.len()) }
+}
+
+priv fn Crew.has_backlog(crew: Crew) -> bool {
+    crew.open_jobs.load(.Relaxed) > crew.awake.load(.Relaxed) * JOBS_PER_WORKER
+}
+
+priv fn Crew.wake_one(crew: Crew, limit: u64) {
+    if crew.awake.load(.Relaxed) >= limit { return }
+    if crew.awake.fetch_add(1, .AcqRel) < limit {
+        let _ = crew.help_calls.send(true)
+    } else {
+        let _ = crew.awake.fetch_sub(1, .AcqRel)
+    }
+}
+
+priv fn Crew.may_rest(crew: Crew, normal: u64) -> bool {
+    if crew.awake.load(.Relaxed) <= normal { return false }
+    if crew.awake.fetch_sub(1, .AcqRel) > normal { return true }
+    let _ = crew.awake.fetch_add(1, .AcqRel)
+    false
 }
 
 priv fn rest_until_needed(crew: Crew, mut w: Worker) -> bool {
     for job in move std.mem.take(mut w.stack) { let _ = crew.queue.send(move job) }
-    let _ = crew.awake.fetch_sub(1, .AcqRel)
     w.checked_at = 0
+    w.is_busy = false
     crew.is_help_needed()
 }
 
-priv fn run_worker(plan: Plan, crew: Crew, is_spare: bool) -> ScanResult needs { std.os.Libc, walk.DarwinBulkSys, MacCpu } {
+priv fn adapt_to_waiting(plan: Plan, crew: Crew, mut w: Worker) needs { SystemCalls } {
+    let now = std.perf.now_ns()
+    if now - w.checked_at < CPU_CHECK_NS { return }
+    let .Some(cpu) = thread_cpu_ns() else { return }
+    let use = if w.checked_at == 0 { CpuUse.Unknown } else { cpu_use_of(cpu - w.checked_cpu, now - w.checked_at) }
+    w.checked_at = now
+    w.checked_cpu = cpu
+    w.is_busy = use is .Busy
+    if w.is_busy { w.reads_ahead = false }
+    if use is .Waiting {
+        w.reads_ahead = true
+        for _ in plan.normal_workers..plan.max_workers { crew.wake_one(plan.max_workers) }
+    }
+}
+
+priv fn run_worker(plan: Plan, crew: Crew, is_spare: bool) -> ScanResult needs { std.os.Libc, walk.DarwinBulkSys, SystemCalls } {
     let w = Worker.new(plan.registry.names.len())
     while next_job(plan, crew, mut w) is .Some(job) {
         match move job {
@@ -229,16 +290,11 @@ priv fn run_worker(plan: Plan, crew: Crew, is_spare: bool) -> ScanResult needs {
                 use_rules(crew, mut w, rules, in_repo, hide_root_git)
                 list_dir(plan, crew, mut w, path, root_len, root, rules)
             },
-            .Files { path, names, items } => count_batch(plan, mut w, path, names, items),
+            .Files { path, names, items } => count_batch(plan, crew, mut w, path, names, items),
         }
         if crew.open_jobs.fetch_sub(1, .AcqRel) == 1 { crew.finish() }
-        let all_awake = crew.awake.load(.Relaxed) >= plan.max_workers
-        if all_awake && !is_spare { continue }
-        match cpu_use(mut w) {
-            .Waiting => if !all_awake { call_all_spares(plan, crew) },
-            .Busy => if is_spare && !rest_until_needed(crew, mut w) { break },
-            .Unknown => {},
-        }
+        if crew.has_backlog() { crew.wake_one(plan.normal_workers) }
+        if is_spare && w.is_busy && crew.may_rest(plan.normal_workers) && !rest_until_needed(crew, mut w) { break }
     }
     let Worker { result, .. } = move w
     result
@@ -292,7 +348,7 @@ priv fn note(mut errors: Vec<str>, code: i32, path: [u8]) {
 }
 
 priv fn list_dir(plan: Plan, crew: Crew, mut w: Worker, path: std.bytes.Bytes, root_len: u64, root: u64, rules: u64)
-    needs { std.os.Libc, walk.DarwinBulkSys }
+    needs { std.os.Libc, walk.DarwinBulkSys, SystemCalls }
 {
     let opts = plan.options
     let is_root = path.len() == root_len
@@ -364,9 +420,9 @@ priv fn list_dir(plan: Plan, crew: Crew, mut w: Worker, path: std.bytes.Bytes, r
         add_job(crew, mut w, Job.Dir { path: child, root_len, root, rules: held, in_repo: w.rules.in_repo, hide_root_git: w.rules.hide_root_git })
     }
     walk.retain_dig(crew.bank, held, kids)
-    let at = std.num.min(BATCH, w.files.len())
+    let at = std.num.min(FILES_PER_JOB, w.files.len())
     while at < w.files.len() {
-        let stop = std.num.min(at + BATCH, w.files.len())
+        let stop = std.num.min(at + FILES_PER_JOB, w.files.len())
         let names = std.bytes.Bytes.new()
         let items: Vec<FileItem> = []
         for k in at..stop {
@@ -380,33 +436,67 @@ priv fn list_dir(plan: Plan, crew: Crew, mut w: Worker, path: std.bytes.Bytes, r
     let half_even_the_last = (w.stack.len() + 1) / 2
     share_work(crew, mut w, half_even_the_last)
     let names = std.mem.replace(mut w.names, std.bytes.Bytes.new())
-    for k in 0..std.num.min(BATCH, w.files.len()) {
-        let f: FileItem = w.files[k]
-        count_file(plan, mut w, dir, path, names, f)
-    }
+    let files = std.mem.take(mut w.files)
+    count_files(plan, crew, mut w, dir, path, names, files[0..std.num.min(FILES_PER_JOB, files.len())])
+    w.files = files
     w.names = names
 }
 
-priv fn count_batch(plan: Plan, mut w: Worker, path: std.bytes.Bytes, names: std.bytes.Bytes, items: Vec<FileItem>)
-    needs { std.os.Libc }
+priv fn count_batch(plan: Plan, crew: Crew, mut w: Worker, path: std.bytes.Bytes, names: std.bytes.Bytes, items: Vec<FileItem>)
+    needs { std.os.Libc, SystemCalls }
 {
     if items.is_empty() { return }
     let base: [u8] = if path.is_empty() { "." } else { path.view_of() }
     match (try std.os.DirFd.open_path_bytes(base, true)) {
         .Ok(dir) => {
-            for f in items { count_file(plan, mut w, dir, path, names, f) }
+            count_files(plan, crew, mut w, dir, path, names, items)
             std.os.DirFd.close_quiet(move dir)
         },
         .Err(e) => note(mut w.result.errors, e.code, path),
     }
 }
 
-priv fn count_file(plan: Plan, mut w: Worker, dir: std.os.DirFd, path: std.bytes.Bytes, names: std.bytes.Bytes, f: FileItem)
-    needs { std.os.Libc }
-{
+priv fn count_files(
+    plan: Plan, crew: Crew, mut w: Worker, dir: std.os.DirFd, path: std.bytes.Bytes, names: std.bytes.Bytes, items: [FileItem],
+) needs { std.os.Libc, SystemCalls } {
+    let at: u64 = 0
+    while at < items.len() {
+        let stop = std.num.min(at + (if w.reads_ahead { plan.files_ahead } else { 1 }), items.len())
+        if stop - at > 1 {
+            w.opened.clear()
+            for k in at..stop { w.opened.push(open_ahead(dir, names, items[k])) }
+        }
+        for k in at..stop {
+            let f: FileItem = items[k]
+            let raw = if stop - at > 1 { w.opened[k - at] } else { NOT_OPEN }
+            count_file(plan, mut w, dir, path, names, f, raw)
+            adapt_to_waiting(plan, crew, mut w)
+        }
+        at = stop
+    }
+}
+
+priv fn open_ahead(dir: std.os.DirFd, names: std.bytes.Bytes, f: FileItem) -> i32 needs { std.os.Libc, SystemCalls } {
+    let opened = try dir.open_file_at_in(names, f.off.to_u64(), f.len.to_u64())
+    match move opened {
+        .Ok(fd) => {
+            let raw = std.os.into_raw(move fd)
+            start_reading(raw)
+            raw
+        },
+        .Err(_) => NOT_OPEN,
+    }
+}
+
+priv fn count_file(
+    plan: Plan, mut w: Worker, dir: std.os.DirFd, path: std.bytes.Bytes, names: std.bytes.Bytes, f: FileItem, opened: i32,
+) needs { std.os.Libc } {
     let from = f.off.to_u64()
     let size = f.len.to_u64()
-    let read = try read_file(dir, names, from, size, f.lang is .Shebang, mut w.data)
+    let read = try {
+        let fd = if opened == NOT_OPEN { dir.open_file_at_in(names, from, size)? } else { std.os.from_raw(opened) }
+        read_file(move fd, f.lang is .Shebang, mut w.data)?
+    }
     if read is .Err(e) {
         note(mut w.result.errors, e.code, joined(path, names.view_range(from, from + size)))
         return
@@ -436,10 +526,7 @@ priv fn joined(path: std.bytes.Bytes, name: [u8]) -> std.bytes.Bytes {
     out
 }
 
-priv fn read_file(dir: std.os.DirFd, names: std.bytes.Bytes, from: u64, size: u64, probe: bool, mut data: std.bytes.Bytes)
-    needs { std.os.Libc } fails { std.os.Errno }
-{
-    let fd = dir.open_file_at_in(names, from, size)?
+priv fn read_file(move fd: std.os.Fd, probe: bool, mut data: std.bytes.Bytes) needs { std.os.Libc } fails { std.os.Errno } {
     defer std.os.close_quiet(move fd)
     data.clear()
     while true {
