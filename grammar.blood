@@ -248,7 +248,7 @@ pub fn javascript() -> Vec<Token> {
 pub fn css() -> Vec<Token> { [block("/*", "*/"), quoted("\""), quoted("'")] }
 pub fn scss() -> Vec<Token> { quotes_c() }
 pub fn proto() -> Vec<Token> { quotes_c() }
-/// `'` is part of a number there (`8'hff`), so it opens nothing.
+/// `'` is part of a number there (`8'hff`), so it does not open a string.
 pub fn verilog() -> Vec<Token> { [line("//"), block("/*", "*/"), quoted("\"")] }
 pub fn slash_quotes() -> Vec<Token> { [line("//"), long("\"")] }
 pub fn nested_c() -> Vec<Token> { nested_slashes() }

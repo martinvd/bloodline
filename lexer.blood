@@ -281,7 +281,7 @@ priv fn value_can_start(d: [u8], blocks: [Block], p: u64, ruby: bool) -> bool {
     match c {
         '(' | ',' | '=' | ':' | '[' | '!' | '&' | '|' | '?' | '{' | ';' | '+' | '-' | '*' | '%'
             | '~' | '^' => true,
-        // `=> /x/` starts one; `<b>/</b>` in JSX does not.
+        // `=> /x/` starts a regex. `<b>/</b>` in JSX does not.
         '>' => at > 0 && d[at - 1] == '=',
         '<' => ruby,
         _ => false,
@@ -464,7 +464,7 @@ priv fn long_bracket_end(d: [u8], p: u64, end: u64) -> u64 {
     end
 }
 
-/// The offset after a Nix `''` string: `'''`, `''$` and `''\` are escapes inside it.
+/// Returns the offset after a Nix `''` string. `'''`, `''$` and `''\` are escapes inside it.
 priv fn nix_string_end(src: Source, mut blocks: [Block], lang: u64, body: u64, end: u64, depth: u64) -> u64 {
     let d = src.data
     let p = body

@@ -280,14 +280,14 @@ pub fn Registry.refine(r: Registry, lang: u64, text: [u8]) -> u64 {
         let matlab = !objective_c && (has(head, "%") || has(head, "function ") || has(head, "end\n"))
         if matlab { return s.matlab }
     } else if lang == s.typescript {
-        // `.ts`: Qt Linguist translations are XML.
+        // Qt Linguist translations are `.ts` files that hold XML.
         let xml = std.bytes.starts_with(head, "<?xml") || std.bytes.starts_with(head, "<!DOCTYPE TS")
         if xml { return s.xml }
     } else if lang == s.perl {
         let prolog = has(head, ":- ") && !has(head, "use strict") && !has(head, "sub ")
         if prolog { return s.prolog }
     } else if lang == s.d {
-        // `.d`: compilers write make rules there.
+        // Compilers write make rules to `.d` files.
         let object_rule = has(head[0..std.bytes.find_byte(head, 0, head.len(), '\n')], ".o:")
         if object_rule { return s.makefile }
     }

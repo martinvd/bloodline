@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Time bloodline against other line counters, all doing the same work.
+"""Time bloodline and other line counters on the same source files.
 
     ./benchmark.py                          time bloodline and every counter below that is installed
     ./benchmark.py --command "old=./old"    also time another program
@@ -11,7 +11,7 @@ file. The "Files" and "Lines" columns show what each one counted.
 "memory" runs find every file in the file cache. "disk" runs drop the file contents from the cache
 first, which needs no administrator rights; folder listings stay cached.
 
-Works on macOS and Linux. Needs Python 3.8, git and blood.
+This script runs on macOS and Linux. It needs Python 3.8, git and blood.
 """
 import argparse, ctypes, json, mmap, os, platform, random, re, shlex, shutil, statistics, subprocess, sys, time
 from pathlib import Path
